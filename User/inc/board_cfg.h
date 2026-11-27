@@ -18,6 +18,9 @@
 /* ---- Stage gate ---- */
 #define APP_STAGE                 (5)
 
+/* hot ISR path executes from zero-wait SRAM (scatter region RAMCODE1) */
+#define RAM_FN  __attribute__((section("RAMCODE1")))
+
 /* Stage1/2 shared */
 #define BOARD_S1_DUTY_PCT         (6u)
 #define BOARD_S1_SOFT_OC_CNT      (2000)            /* Hall cruise @1.8k */
@@ -82,10 +85,13 @@
 #define BOARD_SPD_PERIOD_MS       (10u)
 #define BOARD_PI_SPD_KP           ((int16_t)10000)  /* ~30iq per 100rpm err */
 #define BOARD_PI_SPD_KI           ((int16_t)500)    /* unwind -120->+120 in ~1s */
-#define BOARD_SPD_REF_DEFAULT     ((int16_t)3000)   /* mech rpm @ Pp=2 */
+#define BOARD_SPD_DETUNE_RPM      ((int16_t)600)    /* below: speed PI gains /DIV */
+#define BOARD_SPD_DETUNE_DIV      (4u)              /* 200rpm needs ~15x softer */
+#define BOARD_SPD_REF_DEFAULT     ((int16_t)200)   /* mech rpm @ Pp=2 */
 #define BOARD_SPD_REF_SLEW        ((int16_t)4)      /* rpm / 10ms = 400rpm/s */
 #define BOARD_SPD_IQ_MAX          ((int16_t)320)    /* was 240: loaded cruise needs ~230 */
 #define BOARD_SPD_IQ_BRAKE        ((int16_t)120)    /* max regen iq (<0) — under diagnosis */
+#define BOARD_SPD_BRAKE_MIN_RPM   ((int16_t)500)    /* below: coast only, no regen brake */
 #define BOARD_SPD_IQ_FF           ((int16_t)50)     /* iq ≈ FF*ref/3000 feedforward */
 #define BOARD_SPD_IQ_IDLE         ((int16_t)0)      /* 0: no floor snap at err>=0 */
 #define BOARD_SPD_IQ_HOLD         ((int16_t)12)

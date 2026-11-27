@@ -18,6 +18,7 @@ static uint8_t s_have_edge = 0u;
 static uint16_t s_tick = 0u;
 static int16_t s_iq_slew = 0;
 static int16_t s_ref_cmd = 0;    /* ramped reference (not raw Watch step) */
+static uint8_t s_rpm_dirty = 0u; /* edge window updated -> rpm recompute in 1ms */
 
 /* 6-edge (one elec rev) dt window: kills Hall placement error + tick jitter */
 #define SPD_EDGE_WIN              (6u)
@@ -80,6 +81,7 @@ void BoardSpd_Reset(void)
   s_tick = 0u;
   s_iq_slew = 0;
   s_ref_cmd = 0;
+  s_rpm_dirty = 0u;
   Spd_ClearDtWin();
 }
 
@@ -107,10 +109,9 @@ void BoardSpd_Seed(int16_t rpm_fb, int16_t iq0)
   s_tick = 0u;
 }
 
-void BoardSpd_OnHallEdge(uint8_t hall_st, uint32_t now_tick)
+RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_st, uint32_t now_tick)
 {
   uint32_t dt;
-  int32_t rpm;
   uint8_t cw;
   uint8_t ccw;
 
@@ -161,46 +162,72 @@ void BoardSpd_OnHallEdge(uint8_t hall_st, uint32_t now_tick)
 
   s_hall_last = hall_st;
   s_edge_t = now_tick;
+  s_rpm_dirty = 1u;   /* rpm math (3 divisions) moved to the 1ms task */
+#if (BOARD_PWM_FREQ_KHZ == 8u)
+  g_spd.edge_ms = (uint16_t)(dt >> 3);   /* dt*1000/8000 == dt/8 exactly */
+#else
+  g_spd.edge_ms = (uint16_t)((dt * 1000u) / SPD_TICK_HZ);
+#endif
+}
 
-  /*
-   * rpm from the averaged edge period:
-   * rpm = 10 * (TICK_HZ / avg_dt) / Pp = 10*TICK_HZ*n / (sum_dt*Pp)
-   */
-  rpm = (int32_t)((10u * SPD_TICK_HZ * (uint32_t)s_dt_cnt) /
-                  (s_dt_sum * (uint32_t)BOARD_POLE_PAIRS));
+/*
+ * rpm from the averaged edge period:
+ * rpm = 10 * (TICK_HZ / avg_dt) / Pp = 10*TICK_HZ*n / (sum_dt*Pp)
+ * Runs in the 1ms SysTick task so the 8kHz ADC ISR never divides here.
+ */
+static void Spd_UpdateRpm(void)
+{
+  uint32_t sum;
+  uint8_t cnt;
+  int32_t rpm;
+  int32_t lim;
+
+  if (s_rpm_dirty == 0u)
+  {
+    return;
+  }
+  s_rpm_dirty = 0u;
+  sum = s_dt_sum;   /* aligned 32-bit LDR: atomic vs the ADC ISR writer */
+  cnt = s_dt_cnt;
+  if ((sum == 0u) || (cnt == 0u))
+  {
+    return;
+  }
+
+  rpm = (int32_t)((10u * SPD_TICK_HZ * (uint32_t)cnt) /
+                  (sum * (uint32_t)BOARD_POLE_PAIRS));
   if ((rpm <= 0) || (rpm > 4500))
   {
     return;
   }
   /* proportional jump clamp: reject glitches, don't drag real transients */
+  lim = 100;
+  if (g_spd.spd_fb > 800)
   {
-    int32_t lim = 100;
-    if (g_spd.spd_fb > 800)
+    lim = ((int32_t)g_spd.spd_fb) / 4;   /* ±25% */
+    if (lim < 60)
     {
-      lim = ((int32_t)g_spd.spd_fb) / 4;   /* ±25% */
-      if (lim < 60)
-      {
-        lim = 60;
-      }
+      lim = 60;
     }
-    if ((g_spd.spd_fb > 80) && (rpm > (int32_t)g_spd.spd_fb + (lim * 2)))
-    {
-      rpm = (int32_t)g_spd.spd_fb + lim;
-    }
-    if ((g_spd.spd_fb > 80) && (rpm < (int32_t)g_spd.spd_fb - (lim * 2)))
-    {
-      rpm = (int32_t)g_spd.spd_fb - lim;
-    }
+  }
+  if ((g_spd.spd_fb > 80) && (rpm > (int32_t)g_spd.spd_fb + (lim * 2)))
+  {
+    rpm = (int32_t)g_spd.spd_fb + lim;
+  }
+  if ((g_spd.spd_fb > 80) && (rpm < (int32_t)g_spd.spd_fb - (lim * 2)))
+  {
+    rpm = (int32_t)g_spd.spd_fb - lim;
   }
   /* lighter EMA: the 6-edge window already smooths the measurement */
   g_spd.spd_fb = (int16_t)((((int32_t)g_spd.spd_fb * 3) + rpm) / 4);
-  g_spd.edge_ms = (uint16_t)((dt * 1000u) / SPD_TICK_HZ);
 }
 
 void BoardSpd_On1ms(uint32_t now_ms)
 {
   uint32_t now = g_board.jeoseq_count;
   (void)now_ms;
+
+  Spd_UpdateRpm();   /* divisions live here (1ms task), not in the 8kHz ISR */
 
   if ((s_have_edge != 0u) && ((now - s_edge_t) > SPD_TIMEOUT_TICKS))
   {
@@ -285,6 +312,20 @@ void BoardSpd_Run(uint8_t enable)
     fb = (int16_t)(-fb);
   }
   err = (int16_t)(s_ref_cmd - fb);
+
+  /* low-speed detune: at 200rpm the current overhead vs rotor inertia makes
+     the 3000rpm-tuned gains ~15x too hot -> 70% overshoot + stall cycles.
+     Quarter both P and I below the detune threshold (Ki keeps zero s.s. err) */
+  if (fb < (int16_t)BOARD_SPD_DETUNE_RPM)
+  {
+    s_pi_spd.kp = (int16_t)(BOARD_PI_SPD_KP / (int16_t)BOARD_SPD_DETUNE_DIV);
+    s_pi_spd.ki = (int16_t)(BOARD_PI_SPD_KI / (int16_t)BOARD_SPD_DETUNE_DIV);
+  }
+  else
+  {
+    s_pi_spd.kp = BOARD_PI_SPD_KP;
+    s_pi_spd.ki = BOARD_PI_SPD_KI;
+  }
 
   /* 2) soft Iq ceiling — gentle taper: MAX @800rpm -> MAX-40 @3200rpm.
         Voltage headroom is fine (uq ~40% duty @3k); don't starve torque */

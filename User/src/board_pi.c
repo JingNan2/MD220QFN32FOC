@@ -28,7 +28,7 @@ void BoardPi_Reset(BoardPi_t *pi)
   pi->in_feb = 0;
 }
 
-void BoardPi_Run(BoardPi_t *pi)
+__attribute__((section("RAMCODE1"))) void BoardPi_Run(BoardPi_t *pi)
 {
   int16_t err;
   int32_t u;

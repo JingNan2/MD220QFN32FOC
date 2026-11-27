@@ -15,30 +15,6 @@ static BoardPi_t s_pi_id;
 static BoardPi_t s_pi_iq;
 
 #define ONE_DIV_SQRT3   (37837)   /* Q16 */
-#define EANG90          (16384)
-#define EANG180         (32768)
-
-static int16_t Il_Atan2(int16_t y, int16_t x)
-{
-  int32_t ax = (x >= 0) ? (int32_t)x : -(int32_t)x;
-  int32_t ay = (y >= 0) ? (int32_t)y : -(int32_t)y;
-  int32_t den = ax + ay;
-  int32_t ph;
-  if (den < 1)
-  {
-    den = 1;
-  }
-  ph = (ay * (int32_t)EANG90) / den;
-  if (x < 0)
-  {
-    ph = (int32_t)EANG180 - ph;
-  }
-  if (y < 0)
-  {
-    ph = -ph;
-  }
-  return (int16_t)ph;
-}
 
 void BoardIl_Init(void)
 {
@@ -75,7 +51,7 @@ void BoardIl_Reset(void)
   g_il.dq_ang = 0;
 }
 
-void BoardIl_Step(int16_t iu, int16_t iv, uint16_t e_ang)
+RAM_FN void BoardIl_Step(int16_t iu, int16_t iv, uint16_t e_ang)
 {
   int32_t t_a;
   int32_t t_b;
@@ -89,9 +65,6 @@ void BoardIl_Step(int16_t iu, int16_t iv, uint16_t e_ang)
   int16_t ud;
   int16_t uq;
   int16_t us_max;
-  int16_t abs_u;
-  int16_t abs_d;
-  uint16_t pct;
 
   g_il.e_ang = e_ang;
 
@@ -135,43 +108,13 @@ void BoardIl_Step(int16_t iu, int16_t iv, uint16_t e_ang)
   g_il.ud = ud;
   g_il.uq = uq;
 
-  abs_u = (uq >= 0) ? uq : (int16_t)(-uq);
-  abs_d = (ud >= 0) ? ud : (int16_t)(-ud);
-  if (abs_d > abs_u)
-  {
-    abs_u = (int16_t)(abs_d + (abs_u >> 1));
-  }
-  else
-  {
-    abs_u = (int16_t)(abs_u + (abs_d >> 1));
-  }
-  if (abs_u > us_max)
-  {
-    abs_u = us_max;
-  }
-
-  pct = (uint16_t)((uint16_t)abs_u << 1);
-  if (pct > (uint16_t)BOARD_IL_PCT_MAX)
-  {
-    pct = (uint16_t)BOARD_IL_PCT_MAX;
-  }
-  /* BOARD_IL_PCT_MIN is 0: no Us floor (floor caused rock at stall) */
-
-  g_il.percent = pct;
-  g_il.dq_ang = Il_Atan2(uq, ud);
-  g_il.svm_ang = (uint16_t)((uint16_t)e_ang + (uint16_t)g_il.dq_ang);
-
-  /* Uab this cycle (Q15 ~ Us*sin/cos) */
+  /* Uab via inverse Park — reuses forward-Park sin/cos (was: 2nd sincos). */
   g_il.ualpha_old = g_il.ualpha;
   g_il.ubeta_old = g_il.ubeta;
-  pack = BoardSvm_CalSinCos((int16_t)g_il.svm_ang);
-  sn = (int16_t)(pack >> 16);
-  cs = (int16_t)(pack & 0xFFFF);
-  {
-    int16_t us = (int16_t)(pct >> 1);
-    g_il.ualpha = (int16_t)(((int32_t)us * (int32_t)cs) >> 15);
-    g_il.ubeta = (int16_t)(((int32_t)us * (int32_t)sn) >> 15);
-  }
+  g_il.ualpha = (int16_t)(((ud * (int32_t)cs) - (uq * (int32_t)sn)) >> 15);
+  g_il.ubeta = (int16_t)(((ud * (int32_t)sn) + (uq * (int32_t)cs)) >> 15);
 
-  BoardSvm_UsOut(pct, g_il.svm_ang);
+  /* SVM straight from Uab: no atan2 division, no magnitude approx,
+     no second sin/cos (was: UsOut(pct, svm_ang)). */
+  BoardSvm_UsOutAB(g_il.ualpha, g_il.ubeta);
 }

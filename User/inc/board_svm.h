@@ -18,8 +18,8 @@ extern "C" {
 #define BOARD_PCT_FROM_PCTU8(p) ((uint16_t)(((uint32_t)(p) * 65536u) / 100u))
 
 void BoardSvm_Init(void);
-/* angle Q16 full circle; percent ~Q16 modulation */
-void BoardSvm_UsOut(uint16_t percent, uint16_t angle);
+/* ualpha/ubeta: ud/uq units, full scale = BOARD_IL_PCT_MAX/2 (~80% modulation) */
+void BoardSvm_UsOutAB(int16_t ualpha, int16_t ubeta);
 /* pack: hi=sin Q15, lo=cos Q15 */
 int32_t BoardSvm_CalSinCos(int16_t angle);
 

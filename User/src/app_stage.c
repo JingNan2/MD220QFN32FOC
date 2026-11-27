@@ -17,10 +17,11 @@
 #include "board_il.h"
 #include "board_spd.h"
 #include "board_cfg.h"
+#include "board_isrtim.h"
 #include "ys32md220.h"
 
 /* Watch */
-volatile uint8_t  run_req = 0u;
+volatile uint8_t  run_req = 1u;
 volatile uint8_t  spd_en = 1u;
 volatile int16_t  spd_ref = (int16_t)BOARD_SPD_REF_DEFAULT;
 volatile int16_t  iq_ref = (int16_t)BOARD_IQ_REF_DEFAULT;
@@ -48,6 +49,10 @@ static uint8_t s_hall_edges = 0u;
 static uint16_t s_hall_base = 0u;
 static uint32_t s_hall_edge_tick = 0u;
 static uint32_t s_edge_period = 320u;
+static uint16_t s_adv_step = 0u; /* angle advance per PWM tick (set per edge) */
+static uint16_t s_adv_acc = 0u;  /* accumulated advance since last edge */
+static uint16_t s_cal_t0 = 0u;   /* TIM14 calibration snapshot */
+static uint32_t s_cal_j0 = 0u;   /* jeoseq calibration snapshot */
 static uint8_t s_step_last = 0xFFu;
 static uint8_t s_kick_step = 0u;
 static uint16_t s_kick_div = 0u;
@@ -82,7 +87,7 @@ static const uint8_t s_vec[6][3] = {
 #define DEG60_Q16   (10923u)
 #define DEG90_Q16   (16384u)
 
-static uint8_t S3_HallToStep(uint8_t st)
+RAM_FN static uint8_t S3_HallToStep(uint8_t st)
 {
   uint8_t lead = hall_lead;
   uint8_t step;
@@ -94,17 +99,30 @@ static uint8_t S3_HallToStep(uint8_t st)
   {
     lead = 5u;
   }
-  step = (uint8_t)((s_map[st] + lead) % 6u);
+  step = (uint8_t)(s_map[st] + lead);   /* 0..10: cond-sub, no div on M0 */
+  if (step >= 6u)
+  {
+    step = (uint8_t)(step - 6u);
+  }
   if (dir_inv != 0u)
   {
-    step = (uint8_t)((6u - step) % 6u);
+    step = (uint8_t)(6u - step);        /* 1..6 */
+    if (step >= 6u)
+    {
+      step = (uint8_t)(step - 6u);
+    }
   }
   return step;
 }
 
-static uint16_t S3_StepToDAxis(uint8_t step)
+RAM_FN static uint16_t S3_StepToDAxis(uint8_t step)
 {
-  uint16_t q_ang = (uint16_t)((uint16_t)(step % 6u) * DEG60_Q16);
+  uint16_t q_ang;
+  if (step >= 6u)                          /* caller guarantees 0..5; no div */
+  {
+    step = (uint8_t)(step - 6u);
+  }
+  q_ang = (uint16_t)((uint16_t)step * DEG60_Q16);
   q_ang = (uint16_t)(q_ang + (uint16_t)BOARD_S3_SVM_Q_OFS);
   if (dq_rot != 0u)
   {
@@ -125,7 +143,11 @@ static uint16_t S3_KickDuty(void)
 
 static void S3_ApplyKick(uint8_t step)
 {
-  uint8_t i = (uint8_t)(step % 6u);
+  uint8_t i = step;
+  if (i >= 6u)                 /* 0..11 in; cond-sub, no div on M0 */
+  {
+    i = (uint8_t)(i - 6u);
+  }
   BoardPwm_ApplySixStep(s_vec[i][0], s_vec[i][1], s_vec[i][2], S3_KickDuty());
 }
 
@@ -163,13 +185,11 @@ static void S3_StopSafe(void)
   BoardPwm_BreakEnable();
 }
 
-static uint16_t HallAngInterp(uint8_t step)
+RAM_FN static uint16_t HallAngInterp(uint8_t step)
 {
   uint16_t base;
   uint32_t now;
-  uint32_t dt;
   uint32_t period;
-  uint32_t adv;
 
   now = g_board.jeoseq_count;
   base = (uint16_t)(S3_StepToDAxis(step) + (uint16_t)eang_ofs);
@@ -183,28 +203,26 @@ static uint16_t HallAngInterp(uint8_t step)
         s_edge_period = p;
       }
     }
+    /* one division per edge; per-tick advance is pure add (ISR budget) */
+    period = s_edge_period;
+    if (period < 48u)
+    {
+      period = 48u;
+    }
+    s_adv_step = (uint16_t)((uint32_t)DEG60_Q16 / period);
+    s_adv_acc = 0u;
     s_step_last = step;
     s_hall_base = base;
     s_hall_edge_tick = now;
     return base;
   }
 
-  dt = now - s_hall_edge_tick;
-  period = s_edge_period;
-  if (period < 48u)
+  s_adv_acc = (uint16_t)(s_adv_acc + s_adv_step);
+  if (s_adv_acc > (uint16_t)(DEG60_Q16 - 64u))
   {
-    period = 48u;
+    s_adv_acc = (uint16_t)(DEG60_Q16 - 64u);
   }
-  if (dt >= period)
-  {
-    dt = period - 1u;
-  }
-  adv = ((uint32_t)DEG60_Q16 * dt) / period;
-  if (adv > (uint32_t)(DEG60_Q16 - 64u))
-  {
-    adv = (uint32_t)(DEG60_Q16 - 64u);
-  }
-  return (uint16_t)(s_hall_base + (uint16_t)adv);
+  return (uint16_t)(s_hall_base + s_adv_acc);
 }
 
 static void S5_LockSnap(void)
@@ -235,9 +253,22 @@ static void S5_LockSnap(void)
   {
     iq0 = (int16_t)(-iq0);
   }
-  if (iq0 < (int16_t)BOARD_S4_OL_PULL_IQ)
   {
-    iq0 = (int16_t)BOARD_S4_OL_PULL_IQ;
+    /* cap hold current by target: full PULL_IQ held for LOCK_HOLD_MS
+       blasts a 200rpm target ~70% past ref -> hunt/stall cycle */
+    int32_t cap = ((int32_t)BOARD_S4_OL_PULL_IQ * (int32_t)spd_ref) / 3000;
+    if (cap < 80)
+    {
+      cap = 80;
+    }
+    if (iq0 > (int16_t)cap)
+    {
+      iq0 = (int16_t)cap;
+    }
+  }
+  if (iq0 < 80)
+  {
+    iq0 = 80;
   }
 
   BoardSpd_Seed(fb, iq0);
@@ -346,9 +377,16 @@ static int16_t Ol_CmdRpm(void)
   }
   else
   {
+#if (BOARD_S4_OL_DTH_RAMP_MS == 1500u)
+    /* /1500 == *2796>>22; AC5 won't fold const div */
+    ceiling = (int16_t)((int32_t)BOARD_S4_OL_PULL_RPM +
+              (int16_t)((((uint32_t)((int32_t)tgt - (int32_t)BOARD_S4_OL_PULL_RPM) *
+                         (uint32_t)t_acc) * 2796u) >> 22));
+#else
     ceiling = (int16_t)((int32_t)BOARD_S4_OL_PULL_RPM +
               ((((int32_t)tgt - (int32_t)BOARD_S4_OL_PULL_RPM) * (int32_t)t_acc) /
                (int32_t)BOARD_S4_OL_DTH_RAMP_MS));
+#endif
   }
 
   /*
@@ -385,8 +423,13 @@ static uint16_t Ol_Dth(void)
   {
     return 0u;
   }
+#if (BOARD_POLE_PAIRS == 2u) && (BOARD_PWM_FREQ_KHZ == 8u)
+  /* (rpm*2*65536)/240000 == (rpm*35792)>>16; AC5 won't fold const div */
+  dth = ((uint32_t)rpm * 35792u) >> 16;
+#else
   dth = ((uint32_t)rpm * (uint32_t)BOARD_POLE_PAIRS * 65536u) /
         (30u * (uint32_t)BOARD_PWM_FREQ_KHZ * 1000u);
+#endif
   if (dth < 1u)
   {
     dth = 1u;
@@ -398,7 +441,7 @@ static uint16_t Ol_Dth(void)
   return (uint16_t)dth;
 }
 
-static int16_t IqCmd(void)
+RAM_FN static int16_t IqCmd(void)
 {
   int16_t iq;
 
@@ -408,6 +451,8 @@ static int16_t IqCmd(void)
     {
       return 0;
     }
+    /* keep full PULL_IQ regardless of target: the rotor must track the OL
+       field; starving it at low refs caused slip -> random pull angle */
 #if (BOARD_S4_OL_IQ_SIGN < 0)
     return (int16_t)(-BOARD_S4_OL_PULL_IQ);
 #else
@@ -427,6 +472,14 @@ static int16_t IqCmd(void)
 
   /* speed shaping lives in BoardSpd_Run — only safety cap + low-speed kick here */
   iq = g_spd.iq_cmd;
+  /* no regen braking below the Hall speed floor: braking to zero kills
+     edge flow -> spd_fb=0 -> PI winds up into a locked-rotor stalemate.
+     Coast on friction instead, edges keep flowing, PI catches ref. */
+  if ((iq < 0) && (g_spd.spd_fb >= 0) &&
+      (g_spd.spd_fb < (int16_t)BOARD_SPD_BRAKE_MIN_RPM))
+  {
+    iq = 0;
+  }
   if ((g_spd.spd_fb < 80) && (g_spd.spd_fb >= 0) &&
       (spd_ref > 0) && (iq >= 0) && (iq < (int16_t)BOARD_SPD_IQ_START))
   {
@@ -443,7 +496,7 @@ static int16_t IqCmd(void)
   return iq;
 }
 
-static int16_t IdCmd(void)
+RAM_FN static int16_t IdCmd(void)
 {
   uint16_t t;
   int32_t id;
@@ -502,7 +555,8 @@ static void S5_TryHandoff(void)
       hfb = (int16_t)(-hfb);
     }
     if ((s_lock_hold_ms == 0u) &&
-        (spd_ref > 200) &&
+        (spd_ref > (int16_t)BOARD_S5_OL_CMD_RPM) &&  /* was >200: stalled-rotor
+        restart is only safe when ref is above the OL pull speed */
         (hfb < (int16_t)BOARD_S5_OL_DROP_RPM))
     {
       if (++s_lock_ms > 400u)
@@ -580,6 +634,15 @@ void AppStage_Init(void)
 
 void AppStage_On1ms(void)
 {
+  /* clock calibration: TIM14 delta + jeoseq delta per 1ms SysTick */
+  {
+    uint16_t t_now = BoardIsrTim_Cnt();
+    g_board.tim14_dms = BoardIsrTim_Delta(s_cal_t0, t_now);
+    s_cal_t0 = t_now;
+    g_board.jeo_dms = (uint16_t)(g_board.jeoseq_count - s_cal_j0);
+    s_cal_j0 = g_board.jeoseq_count;
+  }
+
   BoardHall_Poll();
   if ((run_req != 0u) && (g_board.moe_on != 0u) && (s_run_ms < 60000u))
   {
@@ -612,6 +675,20 @@ void AppStage_On1ms(void)
   }
 
   BoardSpd_On1ms(g_board.systick_ms);
+
+  /* ease the (small) inherited OL->Hall angle offset to zero over ~200ms so
+     the voltage vector parks on the Hall q-axis deterministically */
+  if ((foc_lock != 0u) && (s_cl_ofs_need == 0u) && (s_cl_ofs != 0))
+  {
+    if (s_cl_ofs > 0)
+    {
+      s_cl_ofs = (s_cl_ofs > 164) ? (int16_t)(s_cl_ofs - 164) : 0;
+    }
+    else
+    {
+      s_cl_ofs = (s_cl_ofs < -164) ? (int16_t)(s_cl_ofs + 164) : 0;
+    }
+  }
   if (s_ol != 0u)
   {
     if (s_ol_run_ms < 60000u)
@@ -638,7 +715,11 @@ void AppStage_On1ms(void)
       s_kick_div = 0u;
       if (s_hall_edges < (uint8_t)BOARD_S3_KICK_EDGES)
       {
-        s_kick_step = (uint8_t)((s_kick_step + 1u) % 6u);
+        s_kick_step++;
+        if (s_kick_step >= 6u)
+        {
+          s_kick_step = 0u;
+        }
       }
     }
     if ((s_run_ms >= (uint16_t)BOARD_S3_KICK_MIN_MS) &&
@@ -717,11 +798,14 @@ void AppStage_On1ms(void)
   }
 }
 
-void AppStage_OnPwmTick(void)
+RAM_FN void AppStage_OnPwmTick(void)
 {
   int16_t au;
   int16_t av;
   int16_t iq;
+  uint16_t t_h0;
+  uint16_t t_i0;
+  uint16_t dcyc;
 
   if (soft_oc != 0u)
   {
@@ -762,6 +846,7 @@ void AppStage_OnPwmTick(void)
   }
 
   /* Hall edge timestamp every PWM tick: /4 polling added ±4tick jitter */
+  t_h0 = BoardIsrTim_Cnt();
   BoardHall_Poll();
   if ((g_board.hall_valid != 0u) && (s_senseless == 0u))
   {
@@ -799,6 +884,14 @@ void AppStage_OnPwmTick(void)
     if (s_cl_ofs_need != 0u)
     {
       s_cl_ofs = (int16_t)(s_ang - s_hall_ang);
+      /* inherited OL pull angle is random w.r.t. rotor at low-speed handoff;
+         a wildly-off vector (>~66deg) produces near-zero/negative torque ->
+         rocking-stall-restart cycles. Snap to the Hall axis immediately;
+         small offsets ease out in On1ms instead. */
+      if ((s_cl_ofs > 12000) || (s_cl_ofs < -12000))
+      {
+        s_cl_ofs = 0;
+      }
       s_cl_ofs_need = 0u;
     }
     s_ang = (uint16_t)(s_hall_ang + (uint16_t)s_cl_ofs);
@@ -810,16 +903,28 @@ void AppStage_OnPwmTick(void)
     s_hall_ang = s_ang;
   }
 
+  dcyc = BoardIsrTim_Delta(t_h0, BoardIsrTim_Cnt());
+  if (dcyc > g_board.isr_cyc_hall)
+  {
+    g_board.isr_cyc_hall = dcyc;
+  }
+
   if ((s_pwm_div & 1u) != 0u)
   {
     return;
   }
 
+  t_i0 = BoardIsrTim_Cnt();
   g_il.id_ref = IdCmd();
   iq = IqCmd();
   iq_ref = iq;
   g_il.iq_ref = iq;
   BoardIl_Step(g_board.iu, g_board.iv, s_ang);
+  dcyc = BoardIsrTim_Delta(t_i0, BoardIsrTim_Cnt());
+  if (dcyc > g_board.isr_cyc_il)
+  {
+    g_board.isr_cyc_il = dcyc;
+  }
 }
 
 void AppStage_Loop(void)
@@ -864,6 +969,8 @@ void AppStage_Loop(void)
       foc_lock = 0u;
       s_senseless = 0u;
       g_board.isr_cyc_max = 0u;
+      g_board.isr_cyc_hall = 0u;
+      g_board.isr_cyc_il = 0u;
       g_board.isr_ovf = 0u;
       g_board.isr_ovf_cnt = 0u;
       BoardIl_Reset();

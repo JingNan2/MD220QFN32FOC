@@ -94,6 +94,18 @@ static void Uart_BuildLine(void)
   Uart_FmtI32(s_line, &n, (int32_t)spd_ref);
   if (n < UART_NMAX) { s_line[n++] = ','; }
   Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_ovf);
+  if (n < UART_NMAX) { s_line[n++] = ','; }
+  Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_cyc_max);   /* worst tick, cycles */
+  if (n < UART_NMAX) { s_line[n++] = ','; }
+  Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_cyc_hall);  /* hall+angle section */
+  if (n < UART_NMAX) { s_line[n++] = ','; }
+  Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_cyc_il);    /* current-loop section */
+  if (n < UART_NMAX) { s_line[n++] = ','; }
+  Uart_FmtU32(s_line, &n, g_board.isr_ovf_cnt);             /* over-budget count */
+  if (n < UART_NMAX) { s_line[n++] = ','; }
+  Uart_FmtU32(s_line, &n, (uint32_t)g_board.tim14_dms);     /* TIM14 cnt/ms: 48000=48MHz */
+  if (n < UART_NMAX) { s_line[n++] = ','; }
+  Uart_FmtU32(s_line, &n, (uint32_t)g_board.jeo_dms);       /* jeoseq/ms: expect 8 */
   if (n < (UART_NMAX - 1u))
   {
     s_line[n++] = '\r';
@@ -137,7 +149,7 @@ void BoardUart_Init(void)
 
   BoardUart_PutStr("\r\nHallFOC STAGE");
   BoardUart_PutU32((uint32_t)APP_STAGE);
-  BoardUart_PutStr("\r\nms,run,lock,hfb,iqref,iqfb,id,uq,sref,ovf\r\n");
+  BoardUart_PutStr("\r\nms,run,lock,hfb,iqref,iqfb,id,uq,sref,ovf,cycm,hmax,ilmax,ocnt,t14,jps\r\n");
 }
 
 void BoardUart_PutChar(char c)

@@ -37,6 +37,10 @@ typedef struct
   volatile uint8_t  comp_out;
   volatile uint16_t isr_cyc_last;
   volatile uint16_t isr_cyc_max;
+  volatile uint16_t isr_cyc_hall; /* max cycles: hall poll + edge + angle */
+  volatile uint16_t isr_cyc_il;   /* max cycles: IdCmd+IqCmd+BoardIl_Step */
+  volatile uint16_t tim14_dms;    /* TIM14 counts per 1ms (clock calibration) */
+  volatile uint16_t jeo_dms;      /* jeoseq ticks per 1ms (ISR rate, expect 8) */
   volatile uint8_t  isr_ovf;      /* 1 if any ISR exceeded carrier budget */
   volatile uint32_t isr_ovf_cnt;  /* sticky count of over-budget ISRs */
 } BoardCtx_t;

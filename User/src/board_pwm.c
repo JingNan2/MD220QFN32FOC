@@ -168,7 +168,7 @@ void BoardPwm_MoeEnable(FunctionalState NewState)
   g_board.moe_on = (NewState != DISABLE) ? 1u : 0u;
 }
 
-void BoardPwm_SetCompareUVW(uint16_t ccr1, uint16_t ccr2, uint16_t ccr3)
+RAM_FN void BoardPwm_SetCompareUVW(uint16_t ccr1, uint16_t ccr2, uint16_t ccr3)
 {
   TIM_SetCompare1(TIM1, ccr1);
   TIM_SetCompare2(TIM1, ccr2);
@@ -214,7 +214,7 @@ void BoardPwm_AllFloat(void)
   BoardPwm_ChEnable(3u, 0u);
 }
 
-void BoardPwm_EnableAll(void)
+RAM_FN void BoardPwm_EnableAll(void)
 {
   BoardPwm_ChEnable(1u, 1u);
   BoardPwm_ChEnable(2u, 1u);

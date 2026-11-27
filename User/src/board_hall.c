@@ -40,7 +40,7 @@ void BoardHall_Init(void)
   BoardHall_Poll();
 }
 
-void BoardHall_Poll(void)
+RAM_FN void BoardHall_Poll(void)
 {
   uint8_t u;
   uint8_t v;

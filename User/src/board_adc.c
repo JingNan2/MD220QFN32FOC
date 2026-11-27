@@ -78,7 +78,7 @@ void BoardAdc_Init(void)
   NVIC_Init(&nvic);
 }
 
-void BoardAdc_IRQHandler(void)
+RAM_FN void BoardAdc_IRQHandler(void)
 {
   if ((ADC->SR & ADC_FLAG_JEOSEQ) != 0u)
   {
