@@ -1,0 +1,21 @@
+# Keil / MDK build outputs
+MDK-ARM/Objects/
+MDK-ARM/Listings/
+MDK-ARM/*.build_log.htm
+MDK-ARM/build_log.txt
+MDK-ARM/JLinkLog.txt
+MDK-ARM/EventRecorderStub.scvd
+
+# Local IDE / debugger state
+MDK-ARM/*.uvguix.*
+MDK-ARM/*.uvoptx
+MDK-ARM/DebugConfig/
+MDK-ARM/RTE/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+.vscode/
+.idea/
