@@ -170,9 +170,11 @@ void BoardPwm_MoeEnable(FunctionalState NewState)
 
 RAM_FN void BoardPwm_SetCompareUVW(uint16_t ccr1, uint16_t ccr2, uint16_t ccr3)
 {
-  TIM_SetCompare1(TIM1, ccr1);
-  TIM_SetCompare2(TIM1, ccr2);
-  TIM_SetCompare3(TIM1, ccr3);
+  /* direct CCR writes: the lib call bounces through a veneer to Flash,
+     ~10cyc x3 every PWM tick for nothing */
+  TIM1->CCR1 = (uint32_t)ccr1;
+  TIM1->CCR2 = (uint32_t)ccr2;
+  TIM1->CCR3 = (uint32_t)ccr3;
 }
 
 void BoardPwm_SetTestMidDuty(void)
@@ -216,9 +218,11 @@ void BoardPwm_AllFloat(void)
 
 RAM_FN void BoardPwm_EnableAll(void)
 {
-  BoardPwm_ChEnable(1u, 1u);
-  BoardPwm_ChEnable(2u, 1u);
-  BoardPwm_ChEnable(3u, 1u);
+  /* inlined ChEnable x3: each call bounced through a veneer to Flash;
+     this runs every PWM tick via UsOutAB */
+  TIM1->CCER |= (uint16_t)(TIM_CCER_CC1E | TIM_CCER_CC1NE |
+                           TIM_CCER_CC2E | TIM_CCER_CC2NE |
+                           TIM_CCER_CC3E | TIM_CCER_CC3NE);
 }
 
 void BoardPwm_ApplySixStep(uint8_t ph_u, uint8_t ph_v, uint8_t ph_w, uint16_t duty)

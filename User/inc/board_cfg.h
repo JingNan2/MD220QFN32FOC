@@ -38,8 +38,8 @@
 #define BOARD_IQ_SIGN             (1)
 /* Field weaken OFF for tune (set FW_ID_MAX>0 to re-enable) */
 #define BOARD_FW_START_RPM        ((int16_t)2200)
-#define BOARD_FW_ID_MAX           ((int16_t)0)      /* 0 = no Id weak */
-#define BOARD_FW_RPM_SPAN         ((int16_t)1500)
+#define BOARD_FW_ID_MAX           (0)      /* 0 = no Id weak (plain int: used in #if) */
+#define BOARD_FW_RPM_SPAN         (1500)   /* plain int: used in #if */
 #define BOARD_S3_KICK_MIN_MS      (250u)
 #define BOARD_S3_KICK_MAX_MS      (1800u)
 #define BOARD_S3_KICK_EDGES       (2u)
@@ -86,7 +86,7 @@
 #define BOARD_PI_SPD_KP           ((int16_t)10000)  /* ~30iq per 100rpm err */
 #define BOARD_PI_SPD_KI           ((int16_t)500)    /* unwind -120->+120 in ~1s */
 #define BOARD_SPD_DETUNE_RPM      ((int16_t)600)    /* below: speed PI gains /DIV */
-#define BOARD_SPD_DETUNE_DIV      (4u)              /* 200rpm needs ~15x softer */
+#define BOARD_SPD_DETUNE_DIV      (2u)              /* /4 too soft: 200rpm droop->stall */
 #define BOARD_SPD_REF_DEFAULT     ((int16_t)200)   /* mech rpm @ Pp=2 */
 #define BOARD_SPD_REF_SLEW        ((int16_t)4)      /* rpm / 10ms = 400rpm/s */
 #define BOARD_SPD_IQ_MAX          ((int16_t)320)    /* was 240: loaded cruise needs ~230 */
@@ -104,8 +104,8 @@
 
 #define BOARD_SYSCLK_HZ           (48000000u)
 #define BOARD_PWM_TIM_MHZ         (48u)
-/* 8k lim=6000 cycles — full-rate Hall FOC */
-#define BOARD_PWM_FREQ_KHZ        (8u)
+/* 16k lim=3000 cycles — RAM exec + zero-div hot path made this possible */
+#define BOARD_PWM_FREQ_KHZ        (16u)
 #define BOARD_PWM_DEADTIME_US     (0.4f)
 #define BOARD_PWM_ADC_TRG_DELTA   (10u)
 

@@ -154,7 +154,11 @@ RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_st, uint32_t now_tick)
   s_dt_sum -= s_dt_buf[s_dt_idx];
   s_dt_buf[s_dt_idx] = (uint16_t)dt;
   s_dt_sum += dt;
-  s_dt_idx = (uint8_t)((s_dt_idx + 1u) % SPD_EDGE_WIN);
+  s_dt_idx++;
+  if (s_dt_idx >= SPD_EDGE_WIN)   /* cond-wrap, no div on M0 */
+  {
+    s_dt_idx = 0u;
+  }
   if (s_dt_cnt < SPD_EDGE_WIN)
   {
     s_dt_cnt++;
@@ -165,6 +169,8 @@ RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_st, uint32_t now_tick)
   s_rpm_dirty = 1u;   /* rpm math (3 divisions) moved to the 1ms task */
 #if (BOARD_PWM_FREQ_KHZ == 8u)
   g_spd.edge_ms = (uint16_t)(dt >> 3);   /* dt*1000/8000 == dt/8 exactly */
+#elif (BOARD_PWM_FREQ_KHZ == 16u)
+  g_spd.edge_ms = (uint16_t)(dt >> 4);   /* dt*1000/16000 == dt/16 exactly */
 #else
   g_spd.edge_ms = (uint16_t)((dt * 1000u) / SPD_TICK_HZ);
 #endif
@@ -187,11 +193,27 @@ static void Spd_UpdateRpm(void)
     return;
   }
   s_rpm_dirty = 0u;
-  sum = s_dt_sum;   /* aligned 32-bit LDR: atomic vs the ADC ISR writer */
   cnt = s_dt_cnt;
-  if ((sum == 0u) || (cnt == 0u))
+  if ((cnt == 0u) || (s_dt_sum == 0u))
   {
     return;
+  }
+  /* Low rpm: the 6-edge window spans ~150ms @200rpm and its delay makes
+     the speed PI hunt (94<->321 limit cycle). Use only the newest 2 edges
+     below the detune threshold; window delay drops to ~50ms. Hall
+     placement ripple is absorbed by the EMA + jump clamp downstream. */
+  if ((g_spd.spd_fb < (int16_t)BOARD_SPD_DETUNE_RPM) && (cnt >= 2u))
+  {
+    uint8_t i1 = (s_dt_idx == 0u) ? (uint8_t)(SPD_EDGE_WIN - 1u)
+                                  : (uint8_t)(s_dt_idx - 1u);
+    uint8_t i2 = (i1 == 0u) ? (uint8_t)(SPD_EDGE_WIN - 1u)
+                            : (uint8_t)(i1 - 1u);
+    sum = (uint32_t)s_dt_buf[i1] + s_dt_buf[i2];
+    cnt = 2u;
+  }
+  else
+  {
+    sum = s_dt_sum;
   }
 
   rpm = (int32_t)((10u * SPD_TICK_HZ * (uint32_t)cnt) /

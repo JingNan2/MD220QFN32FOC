@@ -51,6 +51,7 @@ static uint32_t s_hall_edge_tick = 0u;
 static uint32_t s_edge_period = 320u;
 static uint16_t s_adv_step = 0u; /* angle advance per PWM tick (set per edge) */
 static uint16_t s_adv_acc = 0u;  /* accumulated advance since last edge */
+static uint8_t  s_adv_dirty = 0u; /* edge stored: recompute adv_step in 1ms */
 static uint16_t s_cal_t0 = 0u;   /* TIM14 calibration snapshot */
 static uint32_t s_cal_j0 = 0u;   /* jeoseq calibration snapshot */
 static uint8_t s_step_last = 0xFFu;
@@ -189,7 +190,6 @@ RAM_FN static uint16_t HallAngInterp(uint8_t step)
 {
   uint16_t base;
   uint32_t now;
-  uint32_t period;
 
   now = g_board.jeoseq_count;
   base = (uint16_t)(S3_StepToDAxis(step) + (uint16_t)eang_ofs);
@@ -203,13 +203,9 @@ RAM_FN static uint16_t HallAngInterp(uint8_t step)
         s_edge_period = p;
       }
     }
-    /* one division per edge; per-tick advance is pure add (ISR budget) */
-    period = s_edge_period;
-    if (period < 48u)
-    {
-      period = 48u;
-    }
-    s_adv_step = (uint16_t)((uint32_t)DEG60_Q16 / period);
+    /* division deferred to the 1ms task: uidiv is a Flash library call and
+       this edge branch is part of the per-tick peak (hmax) at 16kHz */
+    s_adv_dirty = 1u;
     s_adv_acc = 0u;
     s_step_last = step;
     s_hall_base = base;
@@ -426,6 +422,9 @@ static uint16_t Ol_Dth(void)
 #if (BOARD_POLE_PAIRS == 2u) && (BOARD_PWM_FREQ_KHZ == 8u)
   /* (rpm*2*65536)/240000 == (rpm*35792)>>16; AC5 won't fold const div */
   dth = ((uint32_t)rpm * 35792u) >> 16;
+#elif (BOARD_POLE_PAIRS == 2u) && (BOARD_PWM_FREQ_KHZ == 16u)
+  /* (rpm*2*65536)/480000 == (rpm*17896)>>16 */
+  dth = ((uint32_t)rpm * 17896u) >> 16;
 #else
   dth = ((uint32_t)rpm * (uint32_t)BOARD_POLE_PAIRS * 65536u) /
         (30u * (uint32_t)BOARD_PWM_FREQ_KHZ * 1000u);
@@ -500,8 +499,10 @@ RAM_FN static int16_t IdCmd(void)
 {
   uint16_t t;
   int32_t id;
+#if (BOARD_FW_ID_MAX != 0)
   int16_t hfb;
   int32_t over;
+#endif
 
   if ((s_ol != 0u) && (s_ol_run_ms < (uint16_t)BOARD_S4_OL_ALIGN_MS))
   {
@@ -510,11 +511,17 @@ RAM_FN static int16_t IdCmd(void)
     {
       t = (uint16_t)BOARD_S4_OL_ALIGN_MS;
     }
+#if (BOARD_S4_OL_ALIGN_MS == 600u)
+    /* /600 == *3495>>21 (max 220*600*3495 < 2^31); AC5 won't fold const div */
+    id = (((int32_t)BOARD_S4_OL_ALIGN_ID * (int32_t)t) * 3495) >> 21;
+#else
     id = ((int32_t)BOARD_S4_OL_ALIGN_ID * (int32_t)t) /
          (int32_t)BOARD_S4_OL_ALIGN_MS;
+#endif
     return (int16_t)id;
   }
 
+#if (BOARD_FW_ID_MAX != 0)
   if ((foc_lock != 0u) && (spd_ref > (int16_t)BOARD_FW_START_RPM))
   {
     hfb = g_spd.spd_fb;
@@ -525,7 +532,12 @@ RAM_FN static int16_t IdCmd(void)
     if (hfb > (int16_t)BOARD_FW_START_RPM)
     {
       over = (int32_t)hfb - (int32_t)BOARD_FW_START_RPM;
+#if (BOARD_FW_RPM_SPAN == 1500)
+      /* /1500 == *2796>>22; AC5 won't fold const div (M0 no divider) */
+      id = -((over * (int32_t)BOARD_FW_ID_MAX * 2796) >> 22);
+#else
       id = -(over * (int32_t)BOARD_FW_ID_MAX) / (int32_t)BOARD_FW_RPM_SPAN;
+#endif
       if (id < (int32_t)(-BOARD_FW_ID_MAX))
       {
         id = (int32_t)(-BOARD_FW_ID_MAX);
@@ -533,6 +545,9 @@ RAM_FN static int16_t IdCmd(void)
       return (int16_t)id;
     }
   }
+#endif
+  /* BOARD_FW_ID_MAX == 0: FW disabled — the old code still ran the division
+     (x*0/1500) every current-loop tick @>2200rpm, ~50cyc of pure waste */
   return 0;
 }
 
@@ -675,6 +690,19 @@ void AppStage_On1ms(void)
   }
 
   BoardSpd_On1ms(g_board.systick_ms);
+
+  /* deferred from HallAngInterp edge branch: division lives in the 1ms
+     task (Flash), not in the PWM tick */
+  if (s_adv_dirty != 0u)
+  {
+    uint32_t p = s_edge_period;
+    if (p < 48u)
+    {
+      p = 48u;
+    }
+    s_adv_step = (uint16_t)((uint32_t)DEG60_Q16 / p);
+    s_adv_dirty = 0u;
+  }
 
   /* ease the (small) inherited OL->Hall angle offset to zero over ~200ms so
      the voltage vector parks on the Hall q-axis deterministically */
@@ -872,7 +900,8 @@ RAM_FN void AppStage_OnPwmTick(void)
     s_foc_warm++;
   }
 
-  /* angle every PWM; current loop every 2nd — cuts ovf (CSV sticky ovf=1) */
+  /* angle + current loop every PWM tick. Was: loop every 2nd tick to dodge
+     Flash-era ovf; with RAM exec cycm peak is 3095/6000, full rate is free */
   if (s_ol != 0u)
   {
     s_ang = (uint16_t)(s_ang + Ol_Dth());
@@ -907,11 +936,6 @@ RAM_FN void AppStage_OnPwmTick(void)
   if (dcyc > g_board.isr_cyc_hall)
   {
     g_board.isr_cyc_hall = dcyc;
-  }
-
-  if ((s_pwm_div & 1u) != 0u)
-  {
-    return;
   }
 
   t_i0 = BoardIsrTim_Cnt();
