@@ -5,6 +5,7 @@
   ******************************************************************************
   */
 #include "board_isrtim.h"
+#include "board_cfg.h"
 #include "ys32md220.h"
 
 void BoardIsrTim_Init(void)
@@ -25,12 +26,12 @@ void BoardIsrTim_Init(void)
   TIM_Cmd(TIM14, ENABLE);
 }
 
-__attribute__((section("RAMCODE1"))) uint16_t BoardIsrTim_Cnt(void)
+RAM_FN uint16_t BoardIsrTim_Cnt(void)
 {
   return (uint16_t)TIM14->CNT;
 }
 
-__attribute__((section("RAMCODE1"))) uint16_t BoardIsrTim_Delta(uint16_t t0, uint16_t t1)
+RAM_FN uint16_t BoardIsrTim_Delta(uint16_t t0, uint16_t t1)
 {
   return (uint16_t)(t1 - t0); /* uint16 wrap OK for ISR << 1.3ms */
 }

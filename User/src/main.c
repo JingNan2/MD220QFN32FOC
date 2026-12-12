@@ -46,7 +46,9 @@ int main(void)
   g_board.systick_ms = 0u;
   SysTick_Config(SystemCoreClock / 1000u);
   BoardUart_Init();
+#if (BOARD_ISR_STATS_ENABLE != 0)
   BoardIsrTim_Init();
+#endif
   BoardPwm_Init();
   BoardAdc_Init();
   BoardComp_Init();
@@ -57,5 +59,6 @@ int main(void)
   while (1)
   {
     AppStage_Loop();
+		
   }
 }

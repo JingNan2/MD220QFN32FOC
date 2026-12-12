@@ -10,26 +10,9 @@
 
 static void BoardPwm_Gpio(void);
 
-void BoardPwm_Init(void)
+static void BoardPwm_ConfigTimeBase(void)
 {
   TIM_TimeBaseInitTypeDef tb;
-  TIM_OCInitTypeDef oc;
-  TIM_BDTRInitTypeDef bdtr;
-  uint16_t pwm_zero;
-  uint16_t adc_trg;
-
-  RCC_APB2PeriphClockCmd(RCC_APB2Periph_SYSCFG, ENABLE);
-  RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM1, ENABLE);
-  RCC_AHB2PeriphClockCmd(RCC_AHB2Periph_GPIOA, ENABLE);
-
-  TIM1->BDTR &= (uint16_t)(~TIM_BDTR_MOE);
-  TIM1->CCER = 0u;
-  TIM1->CR1 &= (uint16_t)(~TIM_CR1_CEN);
-
-  BoardPwm_Gpio();
-
-  pwm_zero = (uint16_t)(BOARD_PWM_PERIOD / 2u);
-  adc_trg = (uint16_t)(BOARD_PWM_PERIOD - BOARD_PWM_ADC_TRG_DELTA);
 
   tb.TIM_Prescaler = 0;
   tb.TIM_CounterMode = TIM_CounterMode_CenterAligned1;
@@ -37,6 +20,11 @@ void BoardPwm_Init(void)
   tb.TIM_ClockDivision = 0;
   tb.TIM_RepetitionCounter = 0;
   TIM_TimeBaseInit(TIM1, &tb);
+}
+
+static void BoardPwm_ConfigOutputs(uint16_t pwm_zero, uint16_t adc_trg)
+{
+  TIM_OCInitTypeDef oc;
 
   oc.TIM_OCMode = TIM_OCMode_PWM1;
   oc.TIM_OutputState = TIM_OutputState_Enable;
@@ -63,8 +51,11 @@ void BoardPwm_Init(void)
   TIM_OC2FastConfig(TIM1, TIM_OCFast_Enable);
   TIM_OC3FastConfig(TIM1, TIM_OCFast_Enable);
   TIM_OC4FastConfig(TIM1, TIM_OCFast_Enable);
+}
 
-  TIM_SelectOutputTrigger(TIM1, TIM_TRGOSource_OC4Ref);
+static void BoardPwm_ConfigBreak(void)
+{
+  TIM_BDTRInitTypeDef bdtr;
 
   bdtr.TIM_OSSRState = TIM_OSSRState_Disable;
   bdtr.TIM_OSSIState = TIM_OSSIState_Disable;
@@ -74,6 +65,30 @@ void BoardPwm_Init(void)
   bdtr.TIM_BreakPolarity = TIM_BreakPolarity_High;
   bdtr.TIM_AutomaticOutput = TIM_AutomaticOutput_Disable;
   TIM_BDTRConfig(TIM1, &bdtr);
+}
+
+void BoardPwm_Init(void)
+{
+  uint16_t pwm_zero;
+  uint16_t adc_trg;
+
+  RCC_APB2PeriphClockCmd(RCC_APB2Periph_SYSCFG, ENABLE);
+  RCC_APB2PeriphClockCmd(RCC_APB2Periph_TIM1, ENABLE);
+  RCC_AHB2PeriphClockCmd(RCC_AHB2Periph_GPIOA, ENABLE);
+
+  TIM1->BDTR &= (uint16_t)(~TIM_BDTR_MOE);
+  TIM1->CCER = 0u;
+  TIM1->CR1 &= (uint16_t)(~TIM_CR1_CEN);
+
+  BoardPwm_Gpio();
+
+  pwm_zero = (uint16_t)(BOARD_PWM_PERIOD / 2u);
+  adc_trg = (uint16_t)(BOARD_PWM_PERIOD - BOARD_PWM_ADC_TRG_DELTA);
+
+  BoardPwm_ConfigTimeBase();
+  BoardPwm_ConfigOutputs(pwm_zero, adc_trg);
+  TIM_SelectOutputTrigger(TIM1, TIM_TRGOSource_OC4Ref);
+  BoardPwm_ConfigBreak();
 
   TIM_ClearFlag(TIM1, TIM_FLAG_Break);
   TIM_ITConfig(TIM1, TIM_IT_Break, DISABLE);
@@ -89,16 +104,11 @@ void BoardPwm_BreakEnable(void)
 #if (BOARD_COMP_OCP_ENABLE != 0)
   NVIC_InitTypeDef nvic;
   TIM_BDTRInitTypeDef bdtr;
-  uint16_t moe;
 
-  if (BoardComp_GetOut() != 0u)
-  {
-    TIM_ITConfig(TIM1, TIM_IT_Break, DISABLE);
-    TIM_ClearFlag(TIM1, TIM_FLAG_Break);
-    return;
-  }
-
-  moe = (uint16_t)(TIM1->BDTR & TIM_BDTR_MOE);
+  /* Arm the break input even while COMP2 is high: with BKE set the hardware
+     forces MOE to 0 until the fault clears, which is the fail-safe state.
+     TIM_BDTRConfig() rewrites BDTR and drops MOE, so this function must be
+     called before BoardPwm_MoeEnable(), never after it. */
   TIM_BDTRStructInit(&bdtr);
   bdtr.TIM_OSSRState = TIM_OSSRState_Disable;
   bdtr.TIM_OSSIState = TIM_OSSIState_Disable;
@@ -108,13 +118,19 @@ void BoardPwm_BreakEnable(void)
   bdtr.TIM_BreakPolarity = TIM_BreakPolarity_High;
   bdtr.TIM_AutomaticOutput = TIM_AutomaticOutput_Disable;
   TIM_BDTRConfig(TIM1, &bdtr);
-  if (moe != 0u)
-  {
-    TIM1->BDTR |= TIM_BDTR_MOE;
-  }
 
   TIM_ClearFlag(TIM1, TIM_FLAG_Break);
-  TIM_ITConfig(TIM1, TIM_IT_Break, ENABLE);
+  /* BKE stays armed regardless, so the comparator keeps MOE at 0. The IRQ is
+     only enabled while COMP is low: BIF can re-assert as long as the break
+     input is active, and the handler masks it until this point again. */
+  if (BoardComp_GetOut() == 0u)
+  {
+    TIM_ITConfig(TIM1, TIM_IT_Break, ENABLE);
+  }
+  else
+  {
+    TIM_ITConfig(TIM1, TIM_IT_Break, DISABLE);
+  }
 
   nvic.NVIC_IRQChannel = TIM1_BRK_UP_TRG_COM_IRQn;
   nvic.NVIC_IRQChannelPriority = BOARD_NVIC_PRIO_TIM1;
@@ -133,39 +149,18 @@ void BoardPwm_BreakDisable(void)
   TIM1->BDTR &= (uint16_t)(~TIM_BDTR_BKE);
 }
 
-void BoardPwm_BootstrapStart(uint8_t lo_pct)
-{
-  uint16_t ccr;
-  uint8_t lo = lo_pct;
-
-  if (lo < 1u)
-  {
-    lo = 1u;
-  }
-  if (lo > 90u)
-  {
-    lo = 90u; /* never hard 100% low (CCR=0) — trips OCP */
-  }
-  /* PWM1: OCx high when CNT<CCR; N-only => low FET on when OCx low */
-  ccr = (uint16_t)(((uint32_t)BOARD_PWM_PERIOD * (uint32_t)(100u - lo)) / 100u);
-  if (ccr < 1u)
-  {
-    ccr = 1u;
-  }
-  if (ccr >= BOARD_PWM_PERIOD)
-  {
-    ccr = (uint16_t)(BOARD_PWM_PERIOD - 1u);
-  }
-  BoardPwm_SetCompareUVW(ccr, ccr, ccr);
-  /* CCxE off, CCxNE on (low-side only); keep CC4E for ADC TRGO */
-  TIM1->CCER = (uint16_t)(TIM_CCER_CC1NE | TIM_CCER_CC2NE | TIM_CCER_CC3NE |
-                           TIM_CCER_CC4E);
-}
-
 void BoardPwm_MoeEnable(FunctionalState NewState)
 {
+  /* Never re-enable the bridge while an OCP is latched or the comparator is
+     high right now. */
+  if ((NewState != DISABLE) &&
+      ((g_board.ocp_latched != 0u) || (BoardComp_GetOut() != 0u)))
+  {
+    NewState = DISABLE;
+  }
   TIM_CtrlPWMOutputs(TIM1, NewState);
-  g_board.moe_on = (NewState != DISABLE) ? 1u : 0u;
+  /* The break input can veto MOE; keep the shadow equal to the real bit. */
+  g_board.moe_on = ((TIM1->BDTR & TIM_BDTR_MOE) != 0u) ? 1u : 0u;
 }
 
 RAM_FN void BoardPwm_SetCompareUVW(uint16_t ccr1, uint16_t ccr2, uint16_t ccr3)
@@ -183,73 +178,12 @@ void BoardPwm_SetTestMidDuty(void)
   BoardPwm_SetCompareUVW(mid, mid, mid);
 }
 
-static void BoardPwm_ChEnable(uint8_t ch, uint8_t en)
-{
-  /* ch 1..3; en: both CCxE+CCxNE */
-  uint16_t mask;
-  if (ch == 1u)
-  {
-    mask = (uint16_t)(TIM_CCER_CC1E | TIM_CCER_CC1NE);
-  }
-  else if (ch == 2u)
-  {
-    mask = (uint16_t)(TIM_CCER_CC2E | TIM_CCER_CC2NE);
-  }
-  else
-  {
-    mask = (uint16_t)(TIM_CCER_CC3E | TIM_CCER_CC3NE);
-  }
-  if (en != 0u)
-  {
-    TIM1->CCER |= mask;
-  }
-  else
-  {
-    TIM1->CCER &= (uint16_t)(~mask);
-  }
-}
-
-void BoardPwm_AllFloat(void)
-{
-  BoardPwm_ChEnable(1u, 0u);
-  BoardPwm_ChEnable(2u, 0u);
-  BoardPwm_ChEnable(3u, 0u);
-}
-
 RAM_FN void BoardPwm_EnableAll(void)
 {
-  /* inlined ChEnable x3: each call bounced through a veneer to Flash;
-     this runs every PWM tick via UsOutAB */
+  /* direct CCER write: runs every PWM tick via UsOutAB, keep it in SRAM */
   TIM1->CCER |= (uint16_t)(TIM_CCER_CC1E | TIM_CCER_CC1NE |
                            TIM_CCER_CC2E | TIM_CCER_CC2NE |
                            TIM_CCER_CC3E | TIM_CCER_CC3NE);
-}
-
-void BoardPwm_ApplySixStep(uint8_t ph_u, uint8_t ph_v, uint8_t ph_w, uint16_t duty)
-{
-  uint16_t ccr_u;
-  uint16_t ccr_v;
-  uint16_t ccr_w;
-  uint16_t mid = (uint16_t)(BOARD_PWM_PERIOD / 2u);
-
-  if (duty < 1u)
-  {
-    duty = 1u;
-  }
-  if (duty >= BOARD_PWM_PERIOD)
-  {
-    duty = (uint16_t)(BOARD_PWM_PERIOD - 1u);
-  }
-
-  /* 0=float (CCER off), 1=Hi PWM, 2=Lo CCR=0 */
-  ccr_u = (ph_u == 1u) ? duty : ((ph_u == 2u) ? 0u : mid);
-  ccr_v = (ph_v == 1u) ? duty : ((ph_v == 2u) ? 0u : mid);
-  ccr_w = (ph_w == 1u) ? duty : ((ph_w == 2u) ? 0u : mid);
-  BoardPwm_SetCompareUVW(ccr_u, ccr_v, ccr_w);
-
-  BoardPwm_ChEnable(1u, (ph_u != 0u) ? 1u : 0u);
-  BoardPwm_ChEnable(2u, (ph_v != 0u) ? 1u : 0u);
-  BoardPwm_ChEnable(3u, (ph_w != 0u) ? 1u : 0u);
 }
 
 void BoardPwm_BreakIRQHandler(void)

@@ -1,41 +1,63 @@
 /**
   ******************************************************************************
   * @file    board_spd.c
-  * @brief   Hall edge -> mech rpm; speed PI -> iq_ref (ref ramp + soft PI).
+  * @brief   Hall edge -> mechanical rpm; speed PI -> iq command.
+  *          Called from app_stage.c: edge timestamp at 16 kHz, rest in 1 ms.
   ******************************************************************************
   */
 #include "board_spd.h"
 #include "board_cfg.h"
 #include "board_ctx.h"
 #include "board_pi.h"
+#include "board_qmath.h"
 
 BoardSpd_t g_spd;
 
-static BoardPi_t s_pi_spd;
-static uint8_t s_hall_last = 0u;
-static uint32_t s_edge_t = 0u;   /* jeoseq tick */
-static uint8_t s_have_edge = 0u;
-static uint16_t s_tick = 0u;
-static int16_t s_iq_slew = 0;
-static int16_t s_ref_cmd = 0;    /* ramped reference (not raw Watch step) */
-static uint8_t s_rpm_dirty = 0u; /* edge window updated -> rpm recompute in 1ms */
+static BoardPi_t s_speed_pi;
+static uint8_t s_last_hall_state = 0u;
+static uint32_t s_last_edge_tick = 0u;
+static uint8_t s_hall_edge_seen = 0u;
+static uint16_t s_speed_tick_ms = 0u;
+static int16_t s_iq_slew_cnt = 0;
+static int16_t s_ref_ramp_rpm = 0;
+static uint8_t s_rpm_dirty = 0u;
+static int8_t s_speed_sign = 1;
 
-/* 6-edge (one elec rev) dt window: kills Hall placement error + tick jitter */
-#define SPD_EDGE_WIN              (6u)
-static uint16_t s_dt_buf[SPD_EDGE_WIN];
-static uint32_t s_dt_sum = 0u;
-static uint8_t s_dt_idx = 0u;
-static uint8_t s_dt_cnt = 0u;
+/* 6-edge (one electrical revolution) dt window: cancels Hall placement error */
+#define SPD_EDGE_WINDOW          (6u)
+#define SPD_RPM_MAX              (4500)  /* rpm, mechanical */
+#define SPD_JUMP_LIM_RPM         (100)
+#define SPD_JUMP_LIM_DIV         (4)
+#define SPD_JUMP_LIM_MIN_RPM     (60)
+#define SPD_JUMP_GATE_RPM        (80)
+#define SPD_EMA_OLD_WEIGHT       (3)
+#define SPD_EMA_DIV              (4)
+#define SPD_TIMEOUT_MIN_RPM      (5)
+#define SPD_CEIL_START_RPM       (800)
+#define SPD_CEIL_DROP_CNT        (40)    /* counts shed from 800 to 3200 rpm */
+#define SPD_CEIL_MIN_CNT         (200)
+#define SPD_SLEW_ERR_FAST_RPM    (-80)
+#define SPD_SLEW_ERR_MID_RPM     (120)
+#define SPD_SLEW_FAST_MULT       (3)
+#define SPD_SLEW_MID_MULT        (2)
+
+static uint16_t s_edge_dt_buf[SPD_EDGE_WINDOW];
+static uint32_t s_edge_dt_sum = 0u;
+static uint8_t s_edge_dt_index = 0u;
+static uint8_t s_edge_dt_count = 0u;
 
 /* tick rate = PWM carrier (jeoseq once per PWM) */
 #define SPD_TICK_HZ   ((uint32_t)BOARD_PWM_FREQ_KHZ * 1000u)
-/* ~300ms no edge */
+/* ~300 ms without an edge */
 #define SPD_TIMEOUT_TICKS  ((uint32_t)BOARD_PWM_FREQ_KHZ * 300u)
+/* rpm = SCALE * cnt * (65536/sum) >> 12; SCALE = 10*TICK_HZ/(16*Pp) */
+#define SPD_RPM_SCALE \
+  ((uint32_t)((10u * SPD_TICK_HZ) / (16u * BOARD_POLE_PAIRS)))
 
-/* CW: 1-3-2-6-4-5-1 */
-static uint8_t Spd_NextCw(uint8_t h)
+/* CW sequence: 1-3-2-6-4-5-1 */
+RAM_FN static uint8_t Spd_NextCw(uint8_t hall_state)
 {
-  switch (h)
+  switch (hall_state)
   {
     case 1u: return 3u;
     case 3u: return 2u;
@@ -49,383 +71,522 @@ static uint8_t Spd_NextCw(uint8_t h)
 
 void BoardSpd_Init(void)
 {
-  /* out_min=-BRAKE: allow regen braking; anti-windup via BoardPi kc */
-  BoardPi_Init(&s_pi_spd,
+  BoardPi_Init(&s_speed_pi,
                BOARD_PI_SPD_KP, BOARD_PI_SPD_KI, BOARD_PI_KC,
                BOARD_SPD_IQ_MAX, (int16_t)(-BOARD_SPD_IQ_BRAKE));
   BoardSpd_Reset();
 }
 
-static void Spd_ClearDtWin(void)
+static void Spd_ClearDtWindow(void)
 {
-  uint8_t i;
-  for (i = 0u; i < SPD_EDGE_WIN; i++)
+  uint8_t index;
+
+  for (index = 0u; index < SPD_EDGE_WINDOW; index++)
   {
-    s_dt_buf[i] = 0u;
+    s_edge_dt_buf[index] = 0u;
   }
-  s_dt_sum = 0u;
-  s_dt_idx = 0u;
-  s_dt_cnt = 0u;
+  s_edge_dt_sum = 0u;
+  s_edge_dt_index = 0u;
+  s_edge_dt_count = 0u;
 }
 
 void BoardSpd_Reset(void)
 {
-  BoardPi_Reset(&s_pi_spd);
-  g_spd.spd_fb = 0;
-  g_spd.spd_ref = 0;
-  g_spd.iq_cmd = 0;
-  g_spd.edge_ms = 0u;
-  s_hall_last = 0u;
-  s_edge_t = 0u;
-  s_have_edge = 0u;
-  s_tick = 0u;
-  s_iq_slew = 0;
-  s_ref_cmd = 0;
+  BoardPi_Reset(&s_speed_pi);
+  g_spd.speed_fb_rpm = 0;
+  g_spd.speed_ref_rpm = 0;
+  g_spd.iq_cmd_cnt = 0;
+  g_spd.edge_period_ms = 0u;
+  s_last_hall_state = 0u;
+  s_last_edge_tick = 0u;
+  s_hall_edge_seen = 0u;
+  s_speed_tick_ms = 0u;
+  s_iq_slew_cnt = 0;
+  s_ref_ramp_rpm = 0;
   s_rpm_dirty = 0u;
-  Spd_ClearDtWin();
+  s_speed_sign = 1;
+  Spd_ClearDtWindow();
 }
 
-void BoardSpd_Seed(int16_t rpm_fb, int16_t iq0)
+void BoardSpd_Seed(int16_t rpm_feedback, int16_t iq_seed)
 {
-  if (rpm_fb < 0)
+  /* Keep the sign: positive = the direction selected by dir_inv. */
+  if (rpm_feedback > SPD_RPM_MAX)
   {
-    rpm_fb = (int16_t)(-rpm_fb);
+    rpm_feedback = SPD_RPM_MAX;
   }
-  if (rpm_fb > 4500)
+  else if (rpm_feedback < -SPD_RPM_MAX)
   {
-    rpm_fb = 4500;
+    rpm_feedback = (int16_t)(-SPD_RPM_MAX);
   }
-  if (iq0 < 0)
+  /* Keep the sign: the seed is a torque/current in the same signed frame. */
+  if (iq_seed > (int16_t)BOARD_SPD_IQ_MAX)
   {
-    iq0 = 0;
+    iq_seed = (int16_t)BOARD_SPD_IQ_MAX;
   }
-  BoardPi_Reset(&s_pi_spd);
-  s_pi_spd.sum = ((int32_t)iq0 << 15);
-  s_pi_spd.out = iq0;
-  g_spd.spd_fb = rpm_fb;
-  s_ref_cmd = rpm_fb;
-  s_iq_slew = iq0;
-  g_spd.iq_cmd = iq0;
-  s_tick = 0u;
+  else if (iq_seed < (int16_t)(-BOARD_SPD_IQ_MAX))
+  {
+    iq_seed = (int16_t)(-BOARD_SPD_IQ_MAX);
+  }
+  BoardPi_Reset(&s_speed_pi);
+  s_speed_pi.integrator_q15 = ((int32_t)iq_seed << 15);
+  s_speed_pi.out = iq_seed;
+  g_spd.speed_fb_rpm = rpm_feedback;
+  /* Signed: the ramp starts from the measured speed and crosses zero when
+     the command direction is reversed. */
+  s_ref_ramp_rpm = rpm_feedback;
+  /* After a reset the edge period is unknown: seed it from the rpm so the
+     Hall-lost timeout does not trip on edge_ms == 0. Do not refresh it on
+     every hold-tick seed, or a real stall would stretch its own timeout. */
+  if ((g_spd.edge_period_ms == 0u) && (rpm_feedback != 0))
+  {
+    uint32_t abs_rpm = (rpm_feedback < 0) ? (uint32_t)(-rpm_feedback)
+                                          : (uint32_t)rpm_feedback;
+    g_spd.edge_period_ms =
+        (uint16_t)(10000u / ((uint32_t)BOARD_POLE_PAIRS * abs_rpm));
+  }
+  s_iq_slew_cnt = iq_seed;
+  g_spd.iq_cmd_cnt = iq_seed;
+  s_speed_tick_ms = 0u;
 }
 
-RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_st, uint32_t now_tick)
+RAM_FN static uint8_t Spd_IsValidStep(uint8_t previous, uint8_t current)
 {
-  uint32_t dt;
-  uint8_t cw;
-  uint8_t ccw;
-
-  if ((hall_st < 1u) || (hall_st > 6u))
+  if ((Spd_NextCw(previous) == current) || (Spd_NextCw(current) == previous))
   {
-    return;
+    return 1u;
   }
+  return 0u;
+}
 
-  if (s_have_edge == 0u)
+RAM_FN static void Spd_PushEdgePeriod(uint32_t dt_ticks)
+{
+  s_edge_dt_sum -= s_edge_dt_buf[s_edge_dt_index];
+  s_edge_dt_buf[s_edge_dt_index] = (uint16_t)dt_ticks;
+  s_edge_dt_sum += dt_ticks;
+  s_edge_dt_index++;
+  if (s_edge_dt_index >= SPD_EDGE_WINDOW)
   {
-    s_hall_last = hall_st;
-    s_edge_t = now_tick;
-    s_have_edge = 1u;
-    return;
+    s_edge_dt_index = 0u;
   }
-
-  if (hall_st == s_hall_last)
+  if (s_edge_dt_count < SPD_EDGE_WINDOW)
   {
-    return;
+    s_edge_dt_count++;
   }
+}
 
-  cw = (Spd_NextCw(s_hall_last) == hall_st) ? 1u : 0u;
-  ccw = (Spd_NextCw(hall_st) == s_hall_last) ? 1u : 0u;
-  if ((cw == 0u) && (ccw == 0u))
-  {
-    return;
-  }
-
-  dt = now_tick - s_edge_t;
-
-  /* need a few PWM periods; reject chatter / absurd speed */
-  if ((dt < 4u) || (dt > (SPD_TICK_HZ / 2u)))
-  {
-    s_hall_last = hall_st;
-    s_edge_t = now_tick;
-    return;
-  }
-
-  /* slide the 6-edge window (partial window during first edges) */
-  s_dt_sum -= s_dt_buf[s_dt_idx];
-  s_dt_buf[s_dt_idx] = (uint16_t)dt;
-  s_dt_sum += dt;
-  s_dt_idx++;
-  if (s_dt_idx >= SPD_EDGE_WIN)   /* cond-wrap, no div on M0 */
-  {
-    s_dt_idx = 0u;
-  }
-  if (s_dt_cnt < SPD_EDGE_WIN)
-  {
-    s_dt_cnt++;
-  }
-
-  s_hall_last = hall_st;
-  s_edge_t = now_tick;
-  s_rpm_dirty = 1u;   /* rpm math (3 divisions) moved to the 1ms task */
+RAM_FN static void Spd_UpdateEdgePeriodMs(uint32_t dt_ticks)
+{
 #if (BOARD_PWM_FREQ_KHZ == 8u)
-  g_spd.edge_ms = (uint16_t)(dt >> 3);   /* dt*1000/8000 == dt/8 exactly */
+  g_spd.edge_period_ms = (uint16_t)(dt_ticks >> 3);
+#elif (BOARD_PWM_FREQ_KHZ == 12u)
+  /* /12 without a runtime divide: 21845/2^18 = 1/12 */
+  g_spd.edge_period_ms = (uint16_t)((dt_ticks * 21845u) >> 18);
 #elif (BOARD_PWM_FREQ_KHZ == 16u)
-  g_spd.edge_ms = (uint16_t)(dt >> 4);   /* dt*1000/16000 == dt/16 exactly */
+  g_spd.edge_period_ms = (uint16_t)(dt_ticks >> 4);
 #else
-  g_spd.edge_ms = (uint16_t)((dt * 1000u) / SPD_TICK_HZ);
+  g_spd.edge_period_ms = (uint16_t)((dt_ticks * 1000u) / SPD_TICK_HZ);
 #endif
 }
 
-/*
- * rpm from the averaged edge period:
- * rpm = 10 * (TICK_HZ / avg_dt) / Pp = 10*TICK_HZ*n / (sum_dt*Pp)
- * Runs in the 1ms SysTick task so the 8kHz ADC ISR never divides here.
- */
+RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick)
+{
+  uint32_t dt_ticks;
+  uint8_t cw;
+
+  if ((hall_state < 1u) || (hall_state > 6u))
+  {
+    return;
+  }
+  if (s_hall_edge_seen == 0u)
+  {
+    s_last_hall_state = hall_state;
+    s_last_edge_tick = now_tick;
+    s_hall_edge_seen = 1u;
+    return;
+  }
+  if (hall_state == s_last_hall_state)
+  {
+    return;
+  }
+  if (Spd_IsValidStep(s_last_hall_state, hall_state) == 0u)
+  {
+    return;
+  }
+
+  /* CCW Hall sequence is forward for our wiring; CW means the rotor is
+     turning against the commanded direction. */
+  cw = (Spd_NextCw(s_last_hall_state) == hall_state) ? 1u : 0u;
+  s_speed_sign = (cw != 0u) ? -1 : 1;
+
+  dt_ticks = now_tick - s_last_edge_tick;
+  if ((dt_ticks < 4u) || (dt_ticks > (SPD_TICK_HZ / 2u)))
+  {
+    s_last_hall_state = hall_state;
+    s_last_edge_tick = now_tick;
+    return;
+  }
+
+  Spd_PushEdgePeriod(dt_ticks);
+  s_last_hall_state = hall_state;
+  s_last_edge_tick = now_tick;
+  s_rpm_dirty = 1u;
+  Spd_UpdateEdgePeriodMs(dt_ticks);
+}
+
+static void Spd_SelectWindow(uint32_t *sum_ticks, uint8_t *edge_count)
+{
+  int16_t feedback_rpm = g_spd.speed_fb_rpm;
+
+  if (feedback_rpm < 0)
+  {
+    feedback_rpm = (int16_t)(-feedback_rpm);
+  }
+  if ((feedback_rpm < (int16_t)BOARD_SPD_DETUNE_RPM) &&
+      (s_edge_dt_count >= 2u))
+  {
+    uint8_t newest = (s_edge_dt_index == 0u) ? (uint8_t)(SPD_EDGE_WINDOW - 1u)
+                                             : (uint8_t)(s_edge_dt_index - 1u);
+    uint8_t older = (newest == 0u) ? (uint8_t)(SPD_EDGE_WINDOW - 1u)
+                                   : (uint8_t)(newest - 1u);
+    *sum_ticks = (uint32_t)s_edge_dt_buf[newest] + s_edge_dt_buf[older];
+    *edge_count = 2u;
+  }
+  else
+  {
+    *sum_ticks = s_edge_dt_sum;
+    *edge_count = s_edge_dt_count;
+  }
+}
+
+static int32_t Spd_ClampRpm(int32_t rpm)
+{
+  int32_t feedback_rpm = g_spd.speed_fb_rpm;
+  int32_t limit_rpm;
+
+  if (feedback_rpm < 0)
+  {
+    feedback_rpm = -feedback_rpm;
+  }
+  if ((rpm <= 0) || (rpm > SPD_RPM_MAX))
+  {
+    return 0;
+  }
+  limit_rpm = SPD_JUMP_LIM_RPM;
+  if (feedback_rpm > SPD_CEIL_START_RPM)
+  {
+    limit_rpm = feedback_rpm / SPD_JUMP_LIM_DIV;
+    if (limit_rpm < SPD_JUMP_LIM_MIN_RPM)
+    {
+      limit_rpm = SPD_JUMP_LIM_MIN_RPM;
+    }
+  }
+  if ((feedback_rpm > SPD_JUMP_GATE_RPM) && (rpm > feedback_rpm + (limit_rpm * 2)))
+  {
+    rpm = feedback_rpm + limit_rpm;
+  }
+  if ((feedback_rpm > SPD_JUMP_GATE_RPM) && (rpm < feedback_rpm - (limit_rpm * 2)))
+  {
+    rpm = feedback_rpm - limit_rpm;
+  }
+  return rpm;
+}
+
 static void Spd_UpdateRpm(void)
 {
-  uint32_t sum;
-  uint8_t cnt;
+  uint32_t sum_ticks;
+  uint8_t edge_count;
   int32_t rpm;
-  int32_t lim;
 
   if (s_rpm_dirty == 0u)
   {
     return;
   }
   s_rpm_dirty = 0u;
-  cnt = s_dt_cnt;
-  if ((cnt == 0u) || (s_dt_sum == 0u))
+  if ((s_edge_dt_count == 0u) || (s_edge_dt_sum == 0u))
   {
     return;
-  }
-  /* Low rpm: the 6-edge window spans ~150ms @200rpm and its delay makes
-     the speed PI hunt (94<->321 limit cycle). Use only the newest 2 edges
-     below the detune threshold; window delay drops to ~50ms. Hall
-     placement ripple is absorbed by the EMA + jump clamp downstream. */
-  if ((g_spd.spd_fb < (int16_t)BOARD_SPD_DETUNE_RPM) && (cnt >= 2u))
-  {
-    uint8_t i1 = (s_dt_idx == 0u) ? (uint8_t)(SPD_EDGE_WIN - 1u)
-                                  : (uint8_t)(s_dt_idx - 1u);
-    uint8_t i2 = (i1 == 0u) ? (uint8_t)(SPD_EDGE_WIN - 1u)
-                            : (uint8_t)(i1 - 1u);
-    sum = (uint32_t)s_dt_buf[i1] + s_dt_buf[i2];
-    cnt = 2u;
-  }
-  else
-  {
-    sum = s_dt_sum;
   }
 
-  rpm = (int32_t)((10u * SPD_TICK_HZ * (uint32_t)cnt) /
-                  (sum * (uint32_t)BOARD_POLE_PAIRS));
-  if ((rpm <= 0) || (rpm > 4500))
+  Spd_SelectWindow(&sum_ticks, &edge_count);
+  if (sum_ticks > 0xFFFFu)
+  {
+    sum_ticks = 0xFFFFu;
+  }
+  /* The Q20 reciprocal keeps this free of runtime division. */
+  rpm = (int32_t)(((uint32_t)SPD_RPM_SCALE * (uint32_t)edge_count *
+                   BoardQ_RecipQ20((uint16_t)sum_ticks)) >> 16);
+  rpm = Spd_ClampRpm(rpm);
+  if (rpm == 0)
   {
     return;
   }
-  /* proportional jump clamp: reject glitches, don't drag real transients */
-  lim = 100;
-  if (g_spd.spd_fb > 800)
+  if (s_speed_sign < 0)
   {
-    lim = ((int32_t)g_spd.spd_fb) / 4;   /* ±25% */
-    if (lim < 60)
-    {
-      lim = 60;
-    }
+    rpm = -rpm;
   }
-  if ((g_spd.spd_fb > 80) && (rpm > (int32_t)g_spd.spd_fb + (lim * 2)))
-  {
-    rpm = (int32_t)g_spd.spd_fb + lim;
-  }
-  if ((g_spd.spd_fb > 80) && (rpm < (int32_t)g_spd.spd_fb - (lim * 2)))
-  {
-    rpm = (int32_t)g_spd.spd_fb - lim;
-  }
-  /* lighter EMA: the 6-edge window already smooths the measurement */
-  g_spd.spd_fb = (int16_t)((((int32_t)g_spd.spd_fb * 3) + rpm) / 4);
+  g_spd.speed_fb_rpm = (int16_t)((((int32_t)g_spd.speed_fb_rpm * SPD_EMA_OLD_WEIGHT) +
+                                  rpm) / SPD_EMA_DIV);
 }
 
-void BoardSpd_On1ms(uint32_t now_ms)
+void BoardSpd_On1ms(void)
 {
-  uint32_t now = g_board.jeoseq_count;
-  (void)now_ms;
+  uint32_t now_tick = g_board.jeoseq_count;
 
-  Spd_UpdateRpm();   /* divisions live here (1ms task), not in the 8kHz ISR */
+  Spd_UpdateRpm();
 
-  if ((s_have_edge != 0u) && ((now - s_edge_t) > SPD_TIMEOUT_TICKS))
+  if ((s_hall_edge_seen != 0u) &&
+      ((now_tick - s_last_edge_tick) > SPD_TIMEOUT_TICKS))
   {
-    if (g_spd.spd_fb > 5)
+    int16_t speed_abs = g_spd.speed_fb_rpm;
+
+    if (speed_abs < 0)
     {
-      g_spd.spd_fb = (int16_t)((g_spd.spd_fb * 3) / 4);
+      speed_abs = (int16_t)(-speed_abs);
+    }
+    if (speed_abs > SPD_TIMEOUT_MIN_RPM)
+    {
+      g_spd.speed_fb_rpm = (int16_t)((g_spd.speed_fb_rpm * SPD_EMA_OLD_WEIGHT) /
+                                     SPD_EMA_DIV);
     }
     else
     {
-      g_spd.spd_fb = 0;
-      g_spd.edge_ms = 0u;
+      g_spd.speed_fb_rpm = 0;
+      g_spd.edge_period_ms = 0u;
     }
-    /* stale dt entries would read a phantom low rpm after a stall */
-    Spd_ClearDtWin();
+    /* Stale dt entries would read a phantom low rpm after a stall. */
+    Spd_ClearDtWindow();
   }
 }
 
-void BoardSpd_BlendFb(int16_t rpm_alt)
+static int16_t Spd_RampRef(int16_t target_rpm)
 {
-  if (rpm_alt < 0)
+  int16_t delta_rpm;
+  int16_t slew;
+
+  /* Descending (including a stop command) uses the faster stop ramp:
+     braking must not wait for the slow acceleration slope. Ascending keeps
+     the gentle BOARD_SPD_REF_SLEW so the current loop is not shocked. */
+  if (target_rpm < s_ref_ramp_rpm)
   {
-    rpm_alt = (int16_t)(-rpm_alt);
+    slew = (int16_t)BOARD_SPD_STOP_SLEW;
   }
-  if (g_spd.spd_fb >= 50)
+  else
   {
-    return;
+    slew = (int16_t)BOARD_SPD_REF_SLEW;
   }
-  if ((rpm_alt < 50) || (rpm_alt > 3500))
+
+  delta_rpm = (int16_t)(target_rpm - s_ref_ramp_rpm);
+  if (delta_rpm > slew)
   {
-    return;
+    delta_rpm = slew;
   }
-  g_spd.spd_fb = (int16_t)((((int32_t)g_spd.spd_fb) + (int32_t)rpm_alt) / 2);
+  if (delta_rpm < (int16_t)(-slew))
+  {
+    delta_rpm = (int16_t)(-slew);
+  }
+  s_ref_ramp_rpm = (int16_t)(s_ref_ramp_rpm + delta_rpm);
+  return s_ref_ramp_rpm;
+}
+
+static void Spd_SetDetuneGains(int16_t feedback_rpm)
+{
+  if (feedback_rpm < 0)
+  {
+    feedback_rpm = (int16_t)(-feedback_rpm);
+  }
+  if (feedback_rpm < (int16_t)BOARD_SPD_DETUNE_RPM)
+  {
+    s_speed_pi.kp_q15 = (int16_t)(BOARD_PI_SPD_KP / (int16_t)BOARD_SPD_DETUNE_DIV);
+    s_speed_pi.ki_q15 = (int16_t)(BOARD_PI_SPD_KI / (int16_t)BOARD_SPD_DETUNE_DIV);
+  }
+  else
+  {
+    s_speed_pi.kp_q15 = BOARD_PI_SPD_KP;
+    s_speed_pi.ki_q15 = BOARD_PI_SPD_KI;
+  }
+}
+
+static int16_t Spd_IqCeiling(int16_t feedback_rpm)
+{
+  int32_t ceiling_cnt = (int32_t)BOARD_SPD_IQ_MAX;
+
+  if (feedback_rpm < 0)
+  {
+    feedback_rpm = (int16_t)(-feedback_rpm);
+  }
+  if (feedback_rpm > SPD_CEIL_START_RPM)
+  {
+    /* /2400 == *3495>>23; AC5 does not fold constant division itself */
+    ceiling_cnt = (int32_t)BOARD_SPD_IQ_MAX -
+                  (((((int32_t)feedback_rpm - SPD_CEIL_START_RPM) * SPD_CEIL_DROP_CNT) *
+                    3495) >> 23);
+  }
+  if (ceiling_cnt < SPD_CEIL_MIN_CNT)
+  {
+    ceiling_cnt = SPD_CEIL_MIN_CNT;
+  }
+  if (ceiling_cnt > (int32_t)BOARD_SPD_IQ_MAX)
+  {
+    ceiling_cnt = (int32_t)BOARD_SPD_IQ_MAX;
+  }
+  return (int16_t)ceiling_cnt;
+}
+
+static int16_t Spd_AddFeedForward(int16_t target_iq, int16_t reference_rpm)
+{
+  int16_t feed_forward_cnt;
+  int16_t ref_abs = reference_rpm;
+
+  if (ref_abs < 0)
+  {
+    ref_abs = (int16_t)(-ref_abs);
+  }
+  if ((target_iq == 0) || (ref_abs == 0))
+  {
+    return target_iq;
+  }
+  /* /3000 == *2796>>23; AC5 does not fold constant division itself */
+  feed_forward_cnt = (int16_t)((((int32_t)BOARD_SPD_IQ_FF * (int32_t)ref_abs) *
+                                2796) >> 23);
+  if (reference_rpm < 0)
+  {
+    feed_forward_cnt = (int16_t)(-feed_forward_cnt);
+  }
+  /* Only add while driving; never against a braking command. */
+  if (((target_iq > 0) && (feed_forward_cnt > 0)) ||
+      ((target_iq < 0) && (feed_forward_cnt < 0)))
+  {
+    target_iq = (int16_t)(target_iq + feed_forward_cnt);
+  }
+  return target_iq;
+}
+
+static int16_t Spd_SlewIq(int16_t target_iq, int16_t err_rpm)
+{
+  int16_t slew_cnt = (int16_t)BOARD_SPD_IQ_SLEW;
+  int16_t delta_cnt;
+
+  if (err_rpm < SPD_SLEW_ERR_FAST_RPM)
+  {
+    slew_cnt = (int16_t)(BOARD_SPD_IQ_SLEW * SPD_SLEW_FAST_MULT);
+  }
+  else if (err_rpm > SPD_SLEW_ERR_MID_RPM)
+  {
+    slew_cnt = (int16_t)(BOARD_SPD_IQ_SLEW * SPD_SLEW_MID_MULT);
+  }
+
+  delta_cnt = (int16_t)(target_iq - s_iq_slew_cnt);
+  if (delta_cnt > slew_cnt)
+  {
+    delta_cnt = slew_cnt;
+  }
+  if (delta_cnt < (int16_t)(-slew_cnt))
+  {
+    delta_cnt = (int16_t)(-slew_cnt);
+  }
+  s_iq_slew_cnt = (int16_t)(s_iq_slew_cnt + delta_cnt);
+  return s_iq_slew_cnt;
+}
+
+/* Drive torque is capped by iq_ceiling; regen torque (opposite the reference)
+   by BOARD_SPD_IQ_BRAKE. Mirrored when the reference is negative (reverse). */
+static void Spd_GetOutLimits(int16_t ref_rpm, int16_t iq_ceiling,
+                             int16_t *out_max, int16_t *out_min)
+{
+  if (ref_rpm < 0)
+  {
+    *out_max = (int16_t)BOARD_SPD_IQ_BRAKE;
+    *out_min = (int16_t)(-iq_ceiling);
+  }
+  else
+  {
+    *out_max = iq_ceiling;
+    *out_min = (int16_t)(-BOARD_SPD_IQ_BRAKE);
+  }
+}
+
+static int16_t Spd_ComputeTargetIq(int16_t ref_rpm, int16_t feedback_rpm,
+                                   int16_t iq_ceiling)
+{
+  int16_t target_iq;
+  int16_t out_max;
+  int16_t out_min;
+
+  Spd_GetOutLimits(ref_rpm, iq_ceiling, &out_max, &out_min);
+  Spd_SetDetuneGains(feedback_rpm);
+  s_speed_pi.out_max = out_max;
+  s_speed_pi.out_min = out_min;
+  s_speed_pi.in_ref = ref_rpm;
+  s_speed_pi.in_feb = feedback_rpm;
+  BoardPi_Run(&s_speed_pi);
+
+  target_iq = s_speed_pi.out;
+  target_iq = Spd_AddFeedForward(target_iq, ref_rpm);
+  if (target_iq > out_max)
+  {
+    target_iq = out_max;
+  }
+  if (target_iq < out_min)
+  {
+    target_iq = out_min;
+  }
+  return target_iq;
+}
+
+static void Spd_Disable(void)
+{
+  BoardPi_Reset(&s_speed_pi);
+  g_spd.iq_cmd_cnt = 0;
+  s_iq_slew_cnt = 0;
+  s_ref_ramp_rpm = 0;
+  s_speed_tick_ms = 0u;
+}
+
+static int16_t Spd_ClampOutput(int16_t target_iq, int16_t iq_ceiling,
+                               int16_t ref_rpm)
+{
+  int16_t out_max;
+  int16_t out_min;
+
+  Spd_GetOutLimits(ref_rpm, iq_ceiling, &out_max, &out_min);
+  if (target_iq < out_min)
+  {
+    target_iq = out_min;
+  }
+  if (target_iq > out_max)
+  {
+    target_iq = out_max;
+  }
+  return target_iq;
 }
 
 void BoardSpd_Run(uint8_t enable)
 {
-  int16_t tgt;
-  int16_t d;
-  int16_t slew;
-  int16_t ref;
-  int16_t fb;
-  int16_t err;
-  int16_t iq_ceil;
+  int16_t ref_rpm;
+  int16_t feedback_rpm;
+  int16_t err_rpm;
+  int16_t iq_ceiling;
+  int16_t target_iq;
 
   if (enable == 0u)
   {
-    BoardPi_Reset(&s_pi_spd);
-    g_spd.iq_cmd = 0;
-    s_iq_slew = 0;
-    s_ref_cmd = 0;
-    s_tick = 0u;
+    Spd_Disable();
     return;
   }
 
-  if (++s_tick < (uint16_t)BOARD_SPD_PERIOD_MS)
+  if (++s_speed_tick_ms < (uint16_t)BOARD_SPD_PERIOD_MS)
   {
     return;
   }
-  s_tick = 0u;
+  s_speed_tick_ms = 0u;
 
-  ref = g_spd.spd_ref;
-  if (ref < 0)
-  {
-    ref = 0;
-  }
+  ref_rpm = Spd_RampRef(g_spd.speed_ref_rpm);
+  feedback_rpm = g_spd.speed_fb_rpm;
+  err_rpm = (int16_t)(ref_rpm - feedback_rpm);
 
-  /* 1) ramp user ref — kills step-to-3000 Iq slam / huge overshoot */
-  d = (int16_t)(ref - s_ref_cmd);
-  if (d > (int16_t)BOARD_SPD_REF_SLEW)
-  {
-    d = (int16_t)BOARD_SPD_REF_SLEW;
-  }
-  if (d < (int16_t)(-BOARD_SPD_REF_SLEW))
-  {
-    d = (int16_t)(-BOARD_SPD_REF_SLEW);
-  }
-  s_ref_cmd = (int16_t)(s_ref_cmd + d);
-
-  fb = g_spd.spd_fb;
-  if (fb < 0)
-  {
-    fb = (int16_t)(-fb);
-  }
-  err = (int16_t)(s_ref_cmd - fb);
-
-  /* low-speed detune: at 200rpm the current overhead vs rotor inertia makes
-     the 3000rpm-tuned gains ~15x too hot -> 70% overshoot + stall cycles.
-     Quarter both P and I below the detune threshold (Ki keeps zero s.s. err) */
-  if (fb < (int16_t)BOARD_SPD_DETUNE_RPM)
-  {
-    s_pi_spd.kp = (int16_t)(BOARD_PI_SPD_KP / (int16_t)BOARD_SPD_DETUNE_DIV);
-    s_pi_spd.ki = (int16_t)(BOARD_PI_SPD_KI / (int16_t)BOARD_SPD_DETUNE_DIV);
-  }
-  else
-  {
-    s_pi_spd.kp = BOARD_PI_SPD_KP;
-    s_pi_spd.ki = BOARD_PI_SPD_KI;
-  }
-
-  /* 2) soft Iq ceiling — gentle taper: MAX @800rpm -> MAX-40 @3200rpm.
-        Voltage headroom is fine (uq ~40% duty @3k); don't starve torque */
-  {
-    int32_t c = (int32_t)BOARD_SPD_IQ_MAX;
-    if (fb > 800)
-    {
-      c = (int32_t)BOARD_SPD_IQ_MAX -
-          (((int32_t)fb - 800) * 40) / 2400;
-    }
-    if (c < 200)
-    {
-      c = 200;
-    }
-    if (c > (int32_t)BOARD_SPD_IQ_MAX)
-    {
-      c = (int32_t)BOARD_SPD_IQ_MAX;
-    }
-    iq_ceil = (int16_t)c;
-  }
-  s_pi_spd.out_max = iq_ceil;
-  s_pi_spd.in_ref = s_ref_cmd;
-  s_pi_spd.in_feb = fb;
-  BoardPi_Run(&s_pi_spd);
-  tgt = s_pi_spd.out;   /* signed: negative = braking */
-
-  /* 3) torque FF on drive side only — adding it to a braking PI out
-        would eat BRAKE headroom (CSV: brake floor -70 instead of -120) */
-  if (tgt > 0)
-  {
-    int16_t ff = (int16_t)(((int32_t)BOARD_SPD_IQ_FF * (int32_t)s_ref_cmd) /
-                            3000);
-    if (ff < 0)
-    {
-      ff = 0;
-    }
-    tgt = (int16_t)(tgt + ff);
-  }
-  if (tgt > iq_ceil)
-  {
-    tgt = iq_ceil;
-  }
-  if (tgt < (int16_t)(-BOARD_SPD_IQ_BRAKE))
-  {
-    tgt = (int16_t)(-BOARD_SPD_IQ_BRAKE);
-  }
-
-  /* 4) Iq slew (symmetric — braking ramps down just as fast) */
-  slew = (int16_t)BOARD_SPD_IQ_SLEW;
-  if (err < (int16_t)(-80))
-  {
-    slew = (int16_t)(BOARD_SPD_IQ_SLEW * 3);
-  }
-  else if (err > 120)
-  {
-    slew = (int16_t)(BOARD_SPD_IQ_SLEW * 2);
-  }
-
-  d = (int16_t)(tgt - s_iq_slew);
-  if (d > slew)
-  {
-    d = slew;
-  }
-  if (d < (int16_t)(-slew))
-  {
-    d = (int16_t)(-slew);
-  }
-  s_iq_slew = (int16_t)(s_iq_slew + d);
-
-  /* 5) symmetric clamp only — no IDLE floor (it pinned iq at 0 for ~0.6s
-        after braking while the integrator unwound) */
-  if (s_iq_slew < (int16_t)(-BOARD_SPD_IQ_BRAKE))
-  {
-    s_iq_slew = (int16_t)(-BOARD_SPD_IQ_BRAKE);
-  }
-  if (s_iq_slew > iq_ceil)
-  {
-    s_iq_slew = iq_ceil;
-  }
-  g_spd.iq_cmd = s_iq_slew;
+  iq_ceiling = Spd_IqCeiling(feedback_rpm);
+  target_iq = Spd_ComputeTargetIq(ref_rpm, feedback_rpm, iq_ceiling);
+  target_iq = Spd_SlewIq(target_iq, err_rpm);
+  g_spd.iq_cmd_cnt = Spd_ClampOutput(target_iq, iq_ceiling, ref_rpm);
 }

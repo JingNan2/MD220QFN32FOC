@@ -9,7 +9,7 @@ extern "C" {
 
 void BoardAdc_Init(void);
 void BoardAdc_IRQHandler(void);
-void BoardAdc_CaptureOffset(uint16_t samples);
+void BoardAdc_CaptureOffset(void);
 
 #ifdef __cplusplus
 }

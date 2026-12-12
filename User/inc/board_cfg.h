@@ -14,180 +14,242 @@
 #define __BOARD_CFG_H
 
 #include "ys32md220.h"
-
+#include "motor_param.h"
 /* ---- Stage gate ---- */
 #define APP_STAGE                 (5)
 
-/* hot ISR path executes from zero-wait SRAM (scatter region RAMCODE1) */
+/* IRQ hot path placement:
+ * 1 = execute from zero-wait SRAM (RAMCODE1 scatter region)
+ * 0 = execute from Flash (1 wait state @48MHz), official-style
+ * Set to 0 to compare code size / ISR cycles without RAM functions. */
+#define BOARD_ISR_IN_RAM          (0)
+
+#if (BOARD_ISR_IN_RAM != 0)
 #define RAM_FN  __attribute__((section("RAMCODE1")))
+#else
+#define RAM_FN
+#endif
+
+/* 1=ISR 周期统计（TIM14 计时），0=关闭，省 ISR 时间 */
+#define BOARD_ISR_STATS_ENABLE    MOTOR_ISR_STATS_ENABLE
+
+/* ---- Parameter entry helpers (compile-time only, zero runtime cost) ----
+ * s8Q7 / s16Q2..s16Q15: per-unit -> Qn counts (Q15 uses 32767, keep |x|<=1)
+ * u16Deg / s16Deg: degrees -> 65536/rev angle counts
+ * Q15_PU / PU16 / DEG_Q16 / DEG10: project aliases
+ * These use float constant expressions, so they cannot be used in #if.
+ */
+#define s8Q7(x)     ((int8_t)(127.0f * (x)))
+#define s16Q2(x)    ((int16_t)(4.0f * (x)))
+#define s16Q3(x)    ((int16_t)(8.0f * (x)))
+#define s16Q4(x)    ((int16_t)(16.0f * (x)))
+#define s16Q5(x)    ((int16_t)(32.0f * (x)))
+#define s16Q6(x)    ((int16_t)(64.0f * (x)))
+#define s16Q7(x)    ((int16_t)(128.0f * (x)))
+#define s16Q8(x)    ((int16_t)(256.0f * (x)))
+#define s16Q9(x)    ((int16_t)(512.0f * (x)))
+#define s16Q10(x)   ((int16_t)(1024.0f * (x)))
+#define s16Q11(x)   ((int16_t)(2048.0f * (x)))
+#define s16Q12(x)   ((int16_t)(4096.0f * (x)))
+#define s16Q13(x)   ((int16_t)(8192.0f * (x)))
+#define s16Q14(x)   ((int16_t)(16384.0f * (x)))
+#define s16Q15(x)   ((int16_t)(32767.0f * (x)))
+#define u16Deg(x)   ((uint16_t)(182.044444f * (x)))
+#define s16Deg(x)   ((int16_t)(182.044444f * (x)))
+
+/* Project aliases */
+#define Q15_PU(x)   s16Q15(x)
+#define PU16(x)     ((uint16_t)(65536.0f * (x)))
+#define DEG_Q16(x)  ((int32_t)(182.044444f * (x)))
+#define DEG10(x)    ((int16_t)(10.0f * (x)))
+
+/* ---- 物理量 -> ADC 计数（内部换算，用户不需要关心）----
+ * 硬件：Rs=0.05Ω、OPA 放大 10 倍、ADC 5V/12 位
+ *   MOTOR_I_MAX_A  = Vref/2/(Gain*Rs) = 5 A（双向可测最大相电流）
+ *   MOTOR_CNT_PER_A ≈ 409.6 counts/A
+ *   MOTOR_CNT_PER_V ≈ 136.5 counts/V（Udc 经 R1/R2 分压后）
+ */
+#define MOTOR_ADC_FULL_CNT        (4095.0f)     /* 12 位 ADC 满量程 */
+#define MOTOR_UDC_MAX_V \
+  (MOTOR_UDC_ADC_VREF_V * ((MOTOR_UDC_R1_KOHM + MOTOR_UDC_R2_KOHM) / MOTOR_UDC_R2_KOHM))
+#define MOTOR_I_MAX_A \
+  (MOTOR_UDC_ADC_VREF_V / 2.0f / (MOTOR_OPA_GAIN * MOTOR_RSHUNT_OHM))
+#define MOTOR_CNT_PER_A \
+  (MOTOR_ADC_FULL_CNT / 2.0f / MOTOR_I_MAX_A)
+#define MOTOR_CNT_PER_V \
+  (MOTOR_ADC_FULL_CNT / MOTOR_UDC_MAX_V)
+#define MOTOR_A_TO_CNT(a)         ((int16_t)((a) * MOTOR_CNT_PER_A))
+#define MOTOR_V_TO_CNT(v)         ((uint16_t)((v) * MOTOR_CNT_PER_V))
 
 /* Stage1/2 shared */
-#define BOARD_S1_DUTY_PCT         (6u)
-#define BOARD_S1_SOFT_OC_CNT      (2000)            /* Hall cruise @1.8k */
-#define BOARD_HALL_LEAD           (2)
+#define BOARD_S1_SOFT_OC_CNT      ((int16_t)MOTOR_SOFT_OC_CNT)
+/* 1 = 1 ms software overcurrent backup, 0 = hardware COMP break only */
+#define BOARD_S1_SOFT_OC_ENABLE   MOTOR_SOFT_OC_ENABLE
 
 /* Stage3 current loop (Q15 gains ~ sealed CurKp/CurKi) */
-#define BOARD_PI_ID_KP            ((int16_t)3000)   /* tighter Id for sine */
-#define BOARD_PI_ID_KI            ((int16_t)120)
-#define BOARD_PI_IQ_KP            ((int16_t)3000)
-#define BOARD_PI_IQ_KI            ((int16_t)120)
-#define BOARD_PI_KC               ((int16_t)32734)
-#define BOARD_IL_PCT_MAX          ((uint16_t)52428) /* ~80% Us — need headroom @1.7k */
-#define BOARD_IL_PCT_MIN          ((uint16_t)0)
-#define BOARD_IQ_REF_DEFAULT      ((int16_t)350)    /* fixed-Iq sine tune */
+#define BOARD_PI_ID_KP            Q15_PU(MOTOR_CUR_KP_PU)   /* 3000 */
+#define BOARD_PI_ID_KI            Q15_PU(MOTOR_CUR_KI_PU)   /* 120 */
+#define BOARD_PI_IQ_KP            Q15_PU(MOTOR_CUR_KP_PU)   /* 3000 */
+#define BOARD_PI_IQ_KI            Q15_PU(MOTOR_CUR_KI_PU)   /* 120 */
+#define BOARD_PI_KC               Q15_PU(MOTOR_CUR_KC_PU)   /* 32734 */
+#define BOARD_IL_PCT_MAX          PU16(MOTOR_MOD_MAX_PU)    /* 52428, 80% Us */
+/* Q16 coefficient numerator: divide by measured Udc ADC counts at 1 ms.
+   Voltage full scale is Udc/sqrt(3); current units are ADC counts. */
+#define BOARD_DECOUPLE_EN         MOTOR_DECOUPLE_EN
+#define BOARD_DECOUPLE_K_NUM(l_mh) \
+  ((uint32_t)(65536.0f * 32768.0f * 0.104719755f * MOTOR_POLE_PAIRS * \
+              ((l_mh) * 0.001f) * 1.732050808f * MOTOR_CNT_PER_V / MOTOR_CNT_PER_A))
+#define BOARD_DECOUPLE_KQ_NUM     BOARD_DECOUPLE_K_NUM(MOTOR_LQ_MH)
+#define BOARD_DECOUPLE_KD_NUM     BOARD_DECOUPLE_K_NUM(MOTOR_LD_MH)
+/* 前馈单独限幅：远小于 PI 的 ±26214，避免异常 rpm/电流把电压顶飞 */
+#define BOARD_DECOUPLE_LIMIT      ((int32_t)8192)
+/* 相电流指令幅值限制（A -> ADC counts） */
+#define BOARD_ISET_MIN_CNT        ((int16_t)MOTOR_A_TO_CNT(MOTOR_ISET_MIN_A))
+#define BOARD_ISET_MAX_CNT        ((int16_t)MOTOR_A_TO_CNT(MOTOR_ISET_MAX_A))
+#define BOARD_IQ_REF_DEFAULT      ((int16_t)MOTOR_IQ_DEFAULT_CNT)
 #define BOARD_IQ_SIGN             (1)
 /* Field weaken OFF for tune (set FW_ID_MAX>0 to re-enable) */
 #define BOARD_FW_START_RPM        ((int16_t)2200)
 #define BOARD_FW_ID_MAX           (0)      /* 0 = no Id weak (plain int: used in #if) */
 #define BOARD_FW_RPM_SPAN         (1500)   /* plain int: used in #if */
-#define BOARD_S3_KICK_MIN_MS      (250u)
-#define BOARD_S3_KICK_MAX_MS      (1800u)
-#define BOARD_S3_KICK_EDGES       (2u)
-#define BOARD_S3_KICK_DUTY        (7u)
-#define BOARD_S3_KICK_STEP_MS     (80u)
-#define BOARD_S3_IQ_BOOST         ((int16_t)550)
-#define BOARD_S3_BOOST_MS         (800u)
 /*
  * I-f start:
  *  1) align: hold angle, Id current
  *  2) pull:  slow omega @ PULL_RPM until Hall sees motion
  *  3) accel: then ramp omega to handoff
  */
-#define BOARD_S4_OL_ALIGN_MS      (600u)
-#define BOARD_S4_OL_ALIGN_ID      ((int16_t)220)
-#define BOARD_S4_OL_PULL_RPM      ((int16_t)50)
-#define BOARD_S4_OL_PULL_IQ       ((int16_t)220)
-#define BOARD_S4_OL_MOTION_RPM    ((int16_t)25)     /* filtered Hall rpm */
-#define BOARD_S4_OL_MOTION_HOLD_MS (500u)
-#define BOARD_S4_OL_DTH_RAMP_MS   (1500u)           /* short: I-f only to handoff */
-#define BOARD_S4_OL_LEAD_RPM      ((int16_t)40)     /* unused in Hall I-f force ramp */
-#define BOARD_S4_OL_SLEW_DIV      (20u)             /* faster I-f to handoff */
-#define BOARD_S4_OL_IQ            ((int16_t)160)
-#define BOARD_S4_OL_IQ_SIGN       (1)
-#define BOARD_S4_OL_EXIT_RPM      ((int16_t)100)
-#define BOARD_S4_OL_EXIT_EDGES    (4u)
-#define BOARD_S5_FOC_WARM_PWM     (64u)
-#define BOARD_S5_OCP_BLANK_MS     (80u)
-#define BOARD_S5_LOCK_HOLD_MS     (300u)
-#define BOARD_S5_OL_MIN_MS        (1000u)           /* allow earlier Hall lock */
-#define BOARD_S5_SRPM_STABLE_MAX  ((int16_t)60)
-/* 0=always I-f start. 1=Hall six-step kick if valid. */
-#define BOARD_S5_KICK_IF_HALL     (0u)
+#define BOARD_S4_OL_ALIGN_MS      MOTOR_ALIGN_MS
+#define BOARD_S4_OL_ALIGN_ID      ((int16_t)MOTOR_ALIGN_ID_CNT)
+#define BOARD_S4_OL_PULL_RPM      ((int16_t)MOTOR_PULL_RPM)
+#define BOARD_S4_OL_PULL_IQ       ((int16_t)MOTOR_PULL_IQ_CNT)
+/* I-f pull axis:
+   0 = legacy Iq pull (Iq sign follows dir_inv)
+   1 = Id pull + Id->Iq handoff ramp after lock */
+#define BOARD_IF_USE_ID           MOTOR_IF_USE_ID
+#define BOARD_HANDOFF_RAMP_MS     MOTOR_HANDOFF_RAMP_MS
+#define BOARD_S4_OL_MOTION_RPM    ((int16_t)MOTOR_MOTION_RPM)
+#define BOARD_S4_OL_MOTION_HOLD_MS MOTOR_MOTION_HOLD_MS
+#define BOARD_S4_OL_DTH_RAMP_MS   MOTOR_DTH_RAMP_MS
+#define BOARD_S4_OL_SLEW_DIV      MOTOR_DTH_SLEW_DIV
+#define BOARD_S5_LOCK_HOLD_MS     MOTOR_LOCK_HOLD_MS
+#define BOARD_S5_OL_MIN_MS        MOTOR_OL_MIN_MS
 /* SVM theta=0 is V+W- = s_vec[2], not s_vec[0]. q -= 120deg so FOC=6-step. */
-#define BOARD_S3_SVM_Q_OFS        ((uint16_t)(65536u - 21845u))
+#define BOARD_S3_SVM_Q_OFS        ((uint16_t)(-DEG_Q16(MOTOR_SVM_OFS_DEG)))
 
 /*
  * Speed loop: ref ramp + PI (signed, braking allowed) + Iq FF on drive side.
  * Braking channel: out_min=-BRAKE pulls overspeed back to ref.
- * 6-edge rpm average. REF_SLEW must match real accel (~317rpm/s @240iq):
- * too fast -> integrator parks at ceiling -> overshoot (CSV: 3330@3k).
+ * 6-edge rpm average. 2 ms loop (official runs 1 ms): less feedback delay.
+ * Gains are scaled for 2 ms, not 10 ms; retune on the bench if needed.
  */
-#define BOARD_SPD_PERIOD_MS       (10u)
-#define BOARD_PI_SPD_KP           ((int16_t)10000)  /* ~30iq per 100rpm err */
-#define BOARD_PI_SPD_KI           ((int16_t)500)    /* unwind -120->+120 in ~1s */
-#define BOARD_SPD_DETUNE_RPM      ((int16_t)600)    /* below: speed PI gains /DIV */
-#define BOARD_SPD_DETUNE_DIV      (2u)              /* /4 too soft: 200rpm droop->stall */
-#define BOARD_SPD_REF_DEFAULT     ((int16_t)200)   /* mech rpm @ Pp=2 */
-#define BOARD_SPD_REF_SLEW        ((int16_t)4)      /* rpm / 10ms = 400rpm/s */
-#define BOARD_SPD_IQ_MAX          ((int16_t)320)    /* was 240: loaded cruise needs ~230 */
-#define BOARD_SPD_IQ_BRAKE        ((int16_t)120)    /* max regen iq (<0) — under diagnosis */
-#define BOARD_SPD_BRAKE_MIN_RPM   ((int16_t)500)    /* below: coast only, no regen brake */
-#define BOARD_SPD_IQ_FF           ((int16_t)50)     /* iq ≈ FF*ref/3000 feedforward */
-#define BOARD_SPD_IQ_IDLE         ((int16_t)0)      /* 0: no floor snap at err>=0 */
-#define BOARD_SPD_IQ_HOLD         ((int16_t)12)
-#define BOARD_SPD_IQ_START        ((int16_t)100)
-#define BOARD_SPD_IQ_SLEW         ((int16_t)30)     /* iq / 10ms */
-#define BOARD_SPD_EDGE_MIN_MS     (1u)
+#define BOARD_SPD_PERIOD_MS       MOTOR_SPD_PERIOD_MS
+/* Power-on default for the runtime spd_en switch */
+#define BOARD_SPD_EN_DEFAULT \
+  ((uint8_t)((MOTOR_CONTROL_MODE == MOTOR_CTRL_MODE_SPEED) ? 1u : 0u))
+#define BOARD_PI_SPD_KP           Q15_PU(MOTOR_SPD_KP_PU)   /* 4000 */
+#define BOARD_PI_SPD_KI           Q15_PU(MOTOR_SPD_KI_PU)   /* 100  */
+#define BOARD_SPD_DETUNE_RPM      ((int16_t)MOTOR_SPD_DETUNE_RPM)
+#define BOARD_SPD_DETUNE_DIV      MOTOR_SPD_DETUNE_DIV
+#define BOARD_SPD_REF_DEFAULT     ((int16_t)MOTOR_SPD_REF_RPM)
+#define BOARD_SPD_REF_SLEW        ((int16_t)MOTOR_SPD_REF_SLEW)
+#define BOARD_SPD_STOP_SLEW       ((int16_t)MOTOR_SPD_STOP_SLEW)
+#define BOARD_SPD_IQ_MAX          BOARD_ISET_MAX_CNT   /* 驱动方向上限 = 相电流上限 */
+#define BOARD_SPD_IQ_BRAKE        ((int16_t)MOTOR_SPD_IQ_BRAKE_CNT)
+#define BOARD_SPD_BRAKE_MIN_RPM   ((int16_t)MOTOR_SPD_BRAKE_MIN_RPM)
+#define BOARD_SPD_IQ_FF           ((int16_t)MOTOR_SPD_IQ_FF_CNT)
+#define BOARD_SPD_IQ_SLEW         ((int16_t)MOTOR_SPD_IQ_SLEW)
+#define BOARD_STOP_DETECT_RPM     ((int16_t)MOTOR_STOP_DETECT_RPM)
+#define BOARD_STOP_RAMP_MS        MOTOR_STOP_RAMP_MS
 
-/* 0=E6S7/SSOP24 PA4 Udc; 1=QFN32 PA0 Udc + Hall PF1/PF0/PB9 */
-#define BOARD_QFN32               (1)
+/*
+ * Hall phase advance (continuous, speed dependent).
+ * Calibration:
+ *   1) set hall_adv_deg10 = 0 in Watch, run a steady closed-loop point;
+ *   2) adjust eang_ofs until g_il.ud_q15 ~ 0, repeat reverse, average;
+ *   3) restore hall_adv_deg10 = 80 (8.0 deg), run 3000 rpm and trim
+ *      hall_adv_deg10 until ud_q15 ~ 0 / current waveform is best.
+ * Units: 0.1 deg; advance ramps linearly to this value at REF_RPM.
+ */
+#define BOARD_HALL_ADV_DEG10_DEFAULT DEG10(MOTOR_HALL_ADV_DEG)   /* 8.0 deg */
+#define BOARD_HALL_ADV_DEG10_MAX     DEG10(MOTOR_HALL_ADV_MAX_DEG) /* 9.0 deg */
+#define BOARD_HALL_ADV_REF_RPM       MOTOR_HALL_ADV_REF_RPM
+#define BOARD_HALL_ADV_LPF_SHIFT     MOTOR_HALL_ADV_LPF_SHIFT
 
 #define BOARD_SYSCLK_HZ           (48000000u)
 #define BOARD_PWM_TIM_MHZ         (48u)
-/* 16k lim=3000 cycles — RAM exec + zero-div hot path made this possible */
-#define BOARD_PWM_FREQ_KHZ        (16u)
-#define BOARD_PWM_DEADTIME_US     (0.4f)
-#define BOARD_PWM_ADC_TRG_DELTA   (10u)
+/* 12k lim=4000 cycles — Flash exec fits with ~2500-cycle ISR */
+#define BOARD_PWM_FREQ_KHZ        MOTOR_PWM_KHZ
+#define BOARD_PWM_DEADTIME_US     MOTOR_DEADTIME_US
+#define BOARD_PWM_ADC_TRG_DELTA   MOTOR_ADC_TRG_DELTA
 
 #define BOARD_NVIC_PRIO_TIM1      (0u)
 #define BOARD_NVIC_PRIO_ADC       (1u)
 
 #define BOARD_ADC_INJ_LEN         (3u)
-#if (BOARD_QFN32 != 0)
 #define BOARD_ADC_CH_UDC          (ADC_Channel_2)
-#else
-#define BOARD_ADC_CH_UDC          (ADC_Channel_4)
-#endif
 #define BOARD_ADC_CH_IU           (ADC_Channel_OPA1)
 #define BOARD_ADC_CH_IV           (ADC_Channel_OPA2)
 #define BOARD_ADC_SAMPLETIME      (ADC_SampleTime_3_5Cycles)
 #define BOARD_ADC_OFFSET_SAMPLES  (256u)
-#define BOARD_ADC_FULL_CNT        (4095u)
 
-#define BOARD_HW_VREF_V           (5.0f)
-#define BOARD_HW_RSHUNT_OHM       (0.05f)
-#define BOARD_HW_IGAIN            (10.0f)
-#define BOARD_HW_DC_R1_KOHM       (10.0f)
-#define BOARD_HW_DC_R2_KOHM       (2.0f)
-#define BOARD_CUR_SIGN            (1)
+#define BOARD_CUR_SIGN            MOTOR_CURRENT_SIGN
 
 /* Motor: confirmed pole_pairs = 2 */
-#define BOARD_POLE_PAIRS          (2u)
-#define BOARD_MOTOR_RS_OHM        (0.8f)
-#define BOARD_MOTOR_LS_MH         (1.5f)
+#define BOARD_POLE_PAIRS          MOTOR_POLE_PAIRS
 
-#define BOARD_S5_HANDOFF_RPM      ((int16_t)450)
 /* I-f forced cmd; lock uses lower Hall threshold */
-#define BOARD_S5_OL_CMD_RPM       ((int16_t)150)
-#define BOARD_S5_OL_HANDOFF_RPM   ((int16_t)70)
-#define BOARD_S5_OL_DROP_RPM      ((int16_t)30)
-#define BOARD_S5_LOCK_MS          (200u)
-#define BOARD_S5_OL_LOCK_MS       (100u)
+#define BOARD_S5_OL_CMD_RPM       ((int16_t)MOTOR_OL_CMD_RPM)
+#define BOARD_S5_OL_HANDOFF_RPM   ((int16_t)MOTOR_HANDOFF_RPM)
+#define BOARD_S5_OL_DROP_RPM      ((int16_t)MOTOR_STALL_RPM)
+#define BOARD_S5_OL_LOCK_MS       MOTOR_LOCK_MS
 
 #define BOARD_COMP_OCP_ENABLE     (1)
-#define BOARD_COMP_OCP_FILT       (96u)
-#define BOARD_COMP_OCP_VREF_N8    (1u)
+#define BOARD_COMP_OCP_FILT       MOTOR_SHORT_FILT
+/* COMP2 短路阈值档位表：n/8 VBG1P2，n=1..8（对应官方 uSHORTP_x_8_VREF） */
+#define BOARD_COMP_OCP_VREF_1_8   (1u)
+#define BOARD_COMP_OCP_VREF_2_8   (2u)
+#define BOARD_COMP_OCP_VREF_3_8   (3u)
+#define BOARD_COMP_OCP_VREF_4_8   (4u)
+#define BOARD_COMP_OCP_VREF_5_8   (5u)
+#define BOARD_COMP_OCP_VREF_6_8   (6u)
+#define BOARD_COMP_OCP_VREF_7_8   (7u)
+#define BOARD_COMP_OCP_VREF_8_8   (8u)
+#define BOARD_COMP_OCP_VREF_N8    (MOTOR_SHORT_VREF_N8)
+#if (BOARD_COMP_OCP_VREF_N8 < BOARD_COMP_OCP_VREF_1_8) || \
+    (BOARD_COMP_OCP_VREF_N8 > BOARD_COMP_OCP_VREF_8_8)
+#error "MOTOR_SHORT_VREF_N8 must be 1..8"
+#endif
 #define BOARD_COMP_OCP_INP        (COMP2_InputPlus_PA1)
 
-#define BOARD_UART_ENABLE         (1)
+#define BOARD_UART_ENABLE         (0)
+/* 1 = 20 Hz CSV telemetry, 0 = no periodic print (init text still once) */
+#define BOARD_UART_PRINT_ENABLE   (0)
 #define BOARD_UART_BAUD           (115200u)
 #define BOARD_UART_PERIOD_MS      (50u)
 #define BOARD_ISR_CYC_LIMIT \
   ((uint32_t)(BOARD_SYSCLK_HZ / ((uint32_t)BOARD_PWM_FREQ_KHZ * 1000u)))
-#if (BOARD_QFN32 != 0)
 #define BOARD_UART_GPIO           (GPIOB)
 #define BOARD_UART_RCC            (RCC_AHB2Periph_GPIOB)
 #define BOARD_UART_PIN            (GPIO_Pin_3)
 #define BOARD_UART_PINSRC         (GPIO_PinSource3)
 #define BOARD_UART_AF             (GPIO_AF_2)
-#else
-#define BOARD_UART_GPIO           (GPIOB)
-#define BOARD_UART_RCC            (RCC_AHB2Periph_GPIOB)
-#define BOARD_UART_PIN            (GPIO_Pin_6)
-#define BOARD_UART_PINSRC         (GPIO_PinSource6)
-#define BOARD_UART_AF             (GPIO_AF_0)
-#endif
 
 #define BOARD_HALL_ENABLE         (1)
 
 /* ---- derived ---- */
-#define BOARD_PWM_DEADTIME_US_X10 \
-  ((uint16_t)((BOARD_PWM_DEADTIME_US) * 10.0f + 0.5f))
 #define BOARD_PWM_PERIOD \
   ((uint16_t)((BOARD_PWM_TIM_MHZ * 500u) / BOARD_PWM_FREQ_KHZ))
+/* 死区：us * MHz = 48MHz 计数（与官方 nPWM_DTim 一致） */
 #define BOARD_PWM_DEADTIME \
-  ((uint16_t)((BOARD_PWM_DEADTIME_US_X10 * BOARD_PWM_TIM_MHZ) / 10u))
+  ((uint16_t)(BOARD_PWM_DEADTIME_US * (float)BOARD_PWM_TIM_MHZ))
 
 #define BOARD_COMP_N8_TO_INM(n)   ((uint32_t)(0x04u + ((n) - 1u)) << 2)
 #define BOARD_COMP_OCP_INM        BOARD_COMP_N8_TO_INM(BOARD_COMP_OCP_VREF_N8)
 
-#define BOARD_HW_I_MAX_A \
-  (BOARD_HW_VREF_V * 0.5f / (BOARD_HW_IGAIN * BOARD_HW_RSHUNT_OHM))
-#define BOARD_HW_UDC_KV \
-  ((BOARD_HW_DC_R1_KOHM + BOARD_HW_DC_R2_KOHM) / BOARD_HW_DC_R2_KOHM)
-#define BOARD_HW_UDC_MAX_V        (BOARD_HW_VREF_V * BOARD_HW_UDC_KV)
-#define BOARD_UDC_RAW_TO_MV(raw) \
-  ((uint32_t)(((uint32_t)(raw) * (uint32_t)((BOARD_HW_UDC_MAX_V) * 1000.0f + 0.5f)) / \
-              (uint32_t)BOARD_ADC_FULL_CNT))
+/* Udc: 电压 -> 12 位 ADC 原始值（换算见 motor_param.h 第 8 节） */
+#define BOARD_UDC_OVP_CNT         MOTOR_V_TO_CNT(MOTOR_UDC_OVP_V)
+#define BOARD_UDC_OVP_REC_CNT     MOTOR_V_TO_CNT(MOTOR_UDC_OVP_REC_V)
+#define BOARD_UDC_LVP_CNT         MOTOR_V_TO_CNT(MOTOR_UDC_LVP_V)
+#define BOARD_UDC_LVP_REC_CNT     MOTOR_V_TO_CNT(MOTOR_UDC_LVP_REC_V)
 
 #endif /* __BOARD_CFG_H */

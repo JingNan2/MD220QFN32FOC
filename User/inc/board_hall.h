@@ -12,6 +12,9 @@ void BoardHall_Init(void);
 void BoardHall_Poll(void);
 uint8_t BoardHall_GetState(void);
 
+/* g_board.jeoseq_count at the last accepted Hall edge (stale = frozen Hall). */
+extern volatile uint32_t hall_last_edge_tick;
+
 #ifdef __cplusplus
 }
 #endif

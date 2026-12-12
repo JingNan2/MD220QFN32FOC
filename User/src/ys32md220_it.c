@@ -9,7 +9,6 @@
 #include "board_ctx.h"
 #include "board_pwm.h"
 #include "board_adc.h"
-#include "app_stage.h"
 
 void NMI_Handler(void)
 {
@@ -33,7 +32,7 @@ void PendSV_Handler(void)
 void SysTick_Handler(void)
 {
   g_board.systick_ms++;
-  AppStage_On1ms();
+  g_board.ms_flag = 1u;
 }
 
 void TIM1_BRK_UP_TRG_COM_IRQHandler(void)
