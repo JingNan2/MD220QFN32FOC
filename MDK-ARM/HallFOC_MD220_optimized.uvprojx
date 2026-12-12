@@ -312,7 +312,7 @@
           </ArmAdsMisc>
           <Cads>
             <interw>1</interw>
-            <Optim>3</Optim>
+            <Optim>2</Optim>
             <oTime>0</oTime>
             <SplitLS>0</SplitLS>
             <OneElfS>1</OneElfS>
@@ -448,6 +448,11 @@
               <FilePath>..\User\src\board_pi.c</FilePath>
             </File>
             <File>
+              <FileName>board_qmath.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\src\board_qmath.c</FilePath>
+            </File>
+            <File>
               <FileName>board_il.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\User\src\board_il.c</FilePath>
@@ -456,11 +461,6 @@
               <FileName>board_spd.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\User\src\board_spd.c</FilePath>
-            </File>
-            <File>
-              <FileName>soft_delay.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\User\src\soft_delay.c</FilePath>
             </File>
           </Files>
         </Group>

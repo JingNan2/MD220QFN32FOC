@@ -16,6 +16,7 @@ extern "C" {
 typedef struct
 {
   volatile uint32_t systick_ms;
+  volatile uint8_t  ms_flag;     /* set by SysTick, cleared by AppStage_Loop */
   volatile uint32_t jeoseq_count;
   volatile uint16_t udc_raw;
   volatile uint16_t iu_raw;

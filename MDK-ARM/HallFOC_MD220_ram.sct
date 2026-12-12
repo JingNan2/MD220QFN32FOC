@@ -1,6 +1,6 @@
 ; *************************************************************
 ; Scatter file: hot ISR path (section RAMCODE1) executes from SRAM
-; 4KB SRAM split: 2KB data (RW+ZI incl. stack) + 2KB code
+; 4KB SRAM: 1.5KB data (RW+ZI incl. 1KB stack) + 2.5KB code
 ; *************************************************************
 
 LR_IROM1 0x08000000 0x00007000  {    ; load region size_region
@@ -10,10 +10,10 @@ LR_IROM1 0x08000000 0x00007000  {    ; load region size_region
    .ANY (+RO)
    .ANY (+XO)
   }
-  RW_IRAM1 0x20000000 0x00000700  {  ; RW data (used ~1456B incl stack)
+  RW_IRAM1 0x20000000 0x00000600  {  ; RW data (used ~1440B incl stack)
    .ANY (+RW +ZI)
   }
-  RW_IRAM2 0x20000700 0x00000900  {  ; hot code in zero-wait SRAM (needs 2208B)
+  RW_IRAM2 0x20000600 0x00000A00  {  ; hot code in zero-wait SRAM
    *.o (RAMCODE1)
   }
 }

@@ -1,7 +1,8 @@
 /**
   ******************************************************************************
   * @file    board_spd.h
-  * @brief   Stage4: Hall mech RPM estimate + speed PI -> iq_ref
+  * @brief   Hall edge -> mechanical rpm; speed PI -> iq command.
+  *          Called from app_stage.c (edge at 16 kHz, rpm/PI in the 1 ms task).
   ******************************************************************************
   */
 #ifndef __BOARD_SPD_H
@@ -15,25 +16,23 @@ extern "C" {
 
 typedef struct
 {
-  int16_t spd_fb;     /* mech rpm LPF */
-  int16_t spd_ref;
-  int16_t iq_cmd;     /* speed PI out */
-  uint16_t edge_ms;   /* last Hall edge period */
+  int16_t speed_fb_rpm;     /* signed mech rpm: + = dir_inv command direction */
+  int16_t speed_ref_rpm;    /* mechanical speed target, rpm */
+  int16_t iq_cmd_cnt;       /* speed PI output, ADC counts */
+  uint16_t edge_period_ms;  /* last Hall edge period, ms */
 } BoardSpd_t;
 
 extern BoardSpd_t g_spd;
 
 void BoardSpd_Init(void);
 void BoardSpd_Reset(void);
-/* After handoff: keep torque, set fb (avoid Iq hole) */
-void BoardSpd_Seed(int16_t rpm_fb, int16_t iq0);
+/* After handoff: seed speed feedback and integrator to avoid an iq hole. */
+void BoardSpd_Seed(int16_t rpm_feedback, int16_t iq_seed);
 /* Hall state change; now_tick = g_board.jeoseq_count (PWM rate). */
-void BoardSpd_OnHallEdge(uint8_t hall_st, uint32_t now_tick);
-/* Timeout / age: call every 1ms */
-void BoardSpd_On1ms(uint32_t now_ms);
-/* Optional alt rpm blend when Hall fb weak (unused in Hall-only) */
-void BoardSpd_BlendFb(int16_t rpm_alt);
-/* Speed PI period (e.g. 10ms). enable=0 holds iq_cmd=0 and resets PI. */
+void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick);
+/* Timeout / rpm update, call every 1 ms. */
+void BoardSpd_On1ms(void);
+/* Speed PI period (10 ms). enable=0 holds iq_cmd=0 and resets the PI. */
 void BoardSpd_Run(uint8_t enable);
 
 #ifdef __cplusplus

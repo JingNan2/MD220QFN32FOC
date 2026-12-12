@@ -8,11 +8,13 @@
 #include "board_cfg.h"
 #include "board_ctx.h"
 #include "board_il.h"
+#include "board_spd.h"
 #include "app_stage.h"
 #include "ys32md220.h"
 
 #if (BOARD_UART_ENABLE != 0)
 
+#if (BOARD_UART_PRINT_ENABLE != 0)
 static uint32_t s_last_ms;
 static char s_line[128];
 static uint8_t s_line_len;
@@ -67,64 +69,116 @@ static void Uart_FmtI32(char *dst, uint8_t *n, int32_t v)
   }
 }
 
-static void Uart_BuildLine(void)
+static void Uart_AppendComma(char *dst, uint8_t *length)
 {
-  uint8_t n = 0u;
+  if (*length < UART_NMAX)
+  {
+    dst[(*length)++] = ',';
+  }
+}
+
+static void Uart_BuildMotionLine(char *dst, uint8_t *length)
+{
   extern volatile uint8_t run_req;
-  extern volatile int16_t iq_ref;
   extern volatile int16_t spd_ref;
 
-  /* ms,run,lock,hfb,iqref,iqfb,id,uq,sref,ovf */
-  Uart_FmtU32(s_line, &n, g_board.systick_ms);
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)run_req);
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)AppStage_GetLock());
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtI32(s_line, &n, (int32_t)AppStage_GetSpdFb());
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtI32(s_line, &n, (int32_t)iq_ref);
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtI32(s_line, &n, (int32_t)g_il.iq);   /* measured q current */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtI32(s_line, &n, (int32_t)g_il.id);   /* measured d current (~0 healthy) */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtI32(s_line, &n, (int32_t)g_il.uq);   /* current-loop output */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtI32(s_line, &n, (int32_t)spd_ref);
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_ovf);
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_cyc_max);   /* worst tick, cycles */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_cyc_hall);  /* hall+angle section */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)g_board.isr_cyc_il);    /* current-loop section */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, g_board.isr_ovf_cnt);             /* over-budget count */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)g_board.tim14_dms);     /* TIM14 cnt/ms: 48000=48MHz */
-  if (n < UART_NMAX) { s_line[n++] = ','; }
-  Uart_FmtU32(s_line, &n, (uint32_t)g_board.jeo_dms);       /* jeoseq/ms: expect 8 */
-  if (n < (UART_NMAX - 1u))
+  /* ms,run,lock,hfb,iqref(applied),iqfb,id,uq,sref */
+  Uart_FmtU32(dst, length, g_board.systick_ms);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)run_req);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)AppStage_GetLock());
+  Uart_AppendComma(dst, length);
+  Uart_FmtI32(dst, length, (int32_t)AppStage_GetSpdFb());
+  Uart_AppendComma(dst, length);
+  Uart_FmtI32(dst, length, (int32_t)g_il.iq_ref);
+  Uart_AppendComma(dst, length);
+  Uart_FmtI32(dst, length, (int32_t)g_il.iq);
+  Uart_AppendComma(dst, length);
+  Uart_FmtI32(dst, length, (int32_t)g_il.id);
+  Uart_AppendComma(dst, length);
+  Uart_FmtI32(dst, length, (int32_t)g_il.uq_q15);
+  Uart_AppendComma(dst, length);
+  Uart_FmtI32(dst, length, (int32_t)spd_ref);
+  Uart_AppendComma(dst, length);
+}
+
+static void Uart_BuildDiagLine(char *dst, uint8_t *length)
+{
+  extern volatile uint8_t spd_en;
+  extern volatile uint8_t soft_oc;
+  extern volatile uint8_t stop_reason;
+  extern volatile int16_t stop_ioc;
+  extern volatile uint8_t stop_iph;
+
+  /* ovf,cycm,hall,edge,ocnt,t14,jps,st,sen,moe,ocp,soc,sr,ioc,ph,flt,ffl */
+  Uart_FmtU32(dst, length, (uint32_t)g_board.isr_ovf);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_board.isr_cyc_max);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_board.hall_valid);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_spd.edge_period_ms);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, g_board.isr_ovf_cnt);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_board.tim14_dms);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_board.jeo_dms);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)AppStage_GetState());
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)spd_en);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_board.moe_on);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_board.ocp_latched);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)soft_oc);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)stop_reason);
+  Uart_AppendComma(dst, length);
+  Uart_FmtI32(dst, length, (int32_t)stop_ioc);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)stop_iph);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)fault_code);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)fault_flags);
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)AppStage_GetHallInvalid());
+  Uart_AppendComma(dst, length);
+  Uart_FmtU32(dst, length, (uint32_t)g_board.hall_state);
+}
+
+static void Uart_BuildLine(void)
+{
+  uint8_t length = 0u;
+
+  Uart_BuildMotionLine(s_line, &length);
+  Uart_BuildDiagLine(s_line, &length);
+  if (length < (UART_NMAX - 1u))
   {
-    s_line[n++] = '\r';
-    s_line[n++] = '\n';
+    s_line[length++] = '\r';
+    s_line[length++] = '\n';
   }
-  s_line_len = n;
+  s_line_len = length;
   s_line_idx = 0u;
   s_busy = 1u;
 }
+#endif /* BOARD_UART_PRINT_ENABLE */
 
 void BoardUart_Init(void)
 {
   GPIO_InitTypeDef gpio;
   UART_InitTypeDef uart;
 
+#if (BOARD_UART_PRINT_ENABLE != 0)
   s_last_ms = 0u;
   s_busy = 0u;
   s_line_len = 0u;
   s_line_idx = 0u;
+#endif
 
   RCC_AHB2PeriphClockCmd(BOARD_UART_RCC, ENABLE);
   RCC_APB2PeriphClockCmd(RCC_APB2Periph_UART1, ENABLE);
@@ -149,7 +203,7 @@ void BoardUart_Init(void)
 
   BoardUart_PutStr("\r\nHallFOC STAGE");
   BoardUart_PutU32((uint32_t)APP_STAGE);
-  BoardUart_PutStr("\r\nms,run,lock,hfb,iqref,iqfb,id,uq,sref,ovf,cycm,hmax,ilmax,ocnt,t14,jps\r\n");
+  BoardUart_PutStr("\r\nms,run,lock,hfb,iqref,iqfb,id,uq,sref,ovf,cycm,hall,edge,ocnt,t14,jps,st,sen,moe,ocp,soc,sr,ioc,ph,flt,ffl,hinv,hst\r\n");
 }
 
 void BoardUart_PutChar(char c)
@@ -208,6 +262,9 @@ void BoardUart_PutI32(int32_t v)
 
 void BoardUart_Poll(void)
 {
+#if (BOARD_UART_PRINT_ENABLE == 0)
+  return;
+#else
   uint32_t now = g_board.systick_ms;
 
   if (s_busy != 0u)
@@ -232,6 +289,7 @@ void BoardUart_Poll(void)
   }
   s_last_ms = now;
   Uart_BuildLine();
+#endif
 }
 
 #else
