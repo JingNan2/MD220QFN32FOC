@@ -1,14 +1,13 @@
 /**
   ******************************************************************************
   * @file    board_uart.c
-  * @brief   Minimal UART1 TX driver, used ONLY by MOTOR_HALL_UART_ONLY hand-turn
-  *          Hall learn mode. Normal FOC never initializes or calls UART1 (use
-  *          jlinkscope over SWD instead). Unreferenced functions/strings are
-  *          stripped by the linker in normal builds.
+  * @brief   UART1 TX interface kept for optional manual debugging only.
+  *          Nothing in normal FOC calls these functions (jlinkscope over SWD
+  *          is used instead), so the linker strips this module completely.
+  *          Pin: PB3 (AF2), 115200 8N1.
   ******************************************************************************
   */
 #include "board_uart.h"
-#include "board_cfg.h"
 #include "ys32md220.h"
 
 void BoardUart_Init(void)
@@ -16,19 +15,19 @@ void BoardUart_Init(void)
   GPIO_InitTypeDef gpio;
   UART_InitTypeDef uart;
 
-  RCC_AHB2PeriphClockCmd(BOARD_UART_RCC, ENABLE);
+  RCC_AHB2PeriphClockCmd(RCC_AHB2Periph_GPIOB, ENABLE);
   RCC_APB2PeriphClockCmd(RCC_APB2Periph_UART1, ENABLE);
 
-  gpio.GPIO_Pin = BOARD_UART_PIN;
+  gpio.GPIO_Pin = GPIO_Pin_3;
   gpio.GPIO_Mode = GPIO_Mode_AF;
   gpio.GPIO_Speed = GPIO_Speed_VeryHigh;
   gpio.GPIO_OType = GPIO_OType_PP;
   gpio.GPIO_PuPd = GPIO_PuPd_UP;
-  GPIO_Init(BOARD_UART_GPIO, &gpio);
-  GPIO_PinAFConfig(BOARD_UART_GPIO, BOARD_UART_PINSRC, BOARD_UART_AF);
+  GPIO_Init(GPIOB, &gpio);
+  GPIO_PinAFConfig(GPIOB, GPIO_PinSource3, GPIO_AF_2);
 
   UART_StructInit(&uart);
-  uart.UART_BaudRate = BOARD_UART_BAUD;
+  uart.UART_BaudRate = 115200u;
   uart.UART_WordLength = UART_WordLength_8b;
   uart.UART_StopBits = UART_StopBits_1;
   uart.UART_Parity = UART_Parity_No;

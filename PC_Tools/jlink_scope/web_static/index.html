@@ -103,7 +103,7 @@
   .lg-item { display: inline-flex; align-items: center; gap: 5px; }
   .lg-bar { display: inline-block; width: 14px; height: 3px; border-radius: 2px; }
   .empty-state { margin: 50px auto; text-align: center; color: var(--muted); line-height: 2; }
-  .toast { position: fixed; bottom: 16px; right: 18px; background: #233247; border: 1px solid #3f5878; padding: 9px 14px; border-radius: 6px; max-width: 440px; z-index: 99; display: none; box-shadow: 0 4px 18px rgba(0,0,0,.4); }
+  .toast { position: fixed; bottom: 16px; right: 18px; background: #233247; border: 1px solid #3f5878; padding: 9px 14px; border-radius: 6px; max-width: 440px; z-index: 9999; display: none; box-shadow: 0 4px 18px rgba(0,0,0,.4); }
   .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: #243244; color: #b8c7da; }
   /* Zoom controls */
   .zoom-group { display: flex; align-items: center; gap: 4px; margin-left: auto; background: #101820; border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; }
@@ -124,6 +124,31 @@
   body.ui-dragging { user-select: none !important; }
   body.ui-dragging iframe { pointer-events: none; }
 
+    /* Hall self-learn & compensation modal */
+  .hl-overlay { position: fixed; inset: 0; background: rgba(4,8,14,.74); z-index: 200; display: none; align-items: center; justify-content: center; }
+  .hl-win { width: min(1240px, 96vw); max-height: 92vh; background: var(--bg); border: 1px solid #3b5573; border-radius: 10px; box-shadow: 0 12px 48px rgba(0,0,0,.65); display: flex; flex-direction: column; overflow: hidden; }
+  .hl-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .hl-body { padding: 10px 12px 14px 12px; overflow-y: auto; }
+  .hl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .hl-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .hl-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-family: Consolas, "Microsoft YaHei UI", monospace; margin-top: 4px; }
+  .hl-table th, .hl-table td { border: 1px solid var(--border); padding: 3px 5px; text-align: center; }
+  .hl-table th { background: #15212d; color: #b9d4f5; font-weight: 600; }
+  .hl-pill { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11.5px; font-weight: 700; background: #263445; color: #bcd; }
+  .hl-pill.run { background: rgba(77,163,255,.18); color: #7cc0ff; }
+  .hl-pill.ok { background: rgba(46,204,113,.16); color: #5be38a; }
+  .hl-pill.bad { background: rgba(255,92,92,.18); color: #ff7b7b; }
+  .hl-bar { height: 8px; background: #0f1720; border-radius: 5px; overflow: hidden; border: 1px solid var(--border); margin: 5px 0; }
+  .hl-bar > div { height: 100%; background: linear-gradient(90deg,#2f7bd1,#4da3ff); width: 0%; transition: width .2s; }
+  .seq-step { display: inline-flex; flex-direction: column; align-items: center; min-width: 50px; padding: 4px 6px; border-radius: 6px; background: #101820; border: 1px solid #2f4863; margin: 2px; }
+  .seq-step b { font-size: 16px; color: #7cc0ff; }
+  .seq-step span { font-size: 10px; color: var(--muted); }
+  .hl-kv { font-size: 12px; line-height: 1.8; }
+  .hl-kv code, code.hl-mono { font-family: Consolas, monospace; color: #e6edf3; background: #101820; padding: 0 4px; border-radius: 3px; }
+  .hl-banner { background: rgba(255,184,77,.10); border: 1px solid #8c6a24; color: #ffd48a; border-radius: 6px; padding: 6px 10px; font-size: 11.5px; line-height: 1.55; margin-bottom: 8px; }
+  .hl-pre { white-space: pre-wrap; font-family: Consolas, monospace; font-size: 11.5px; background: #101820; border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; max-height: 180px; overflow: auto; }
+  @media (max-width: 980px) { .hl-grid, .hl-grid-3 { grid-template-columns: 1fr; } }
+
   @media (max-width: 1000px) { .layout { flex-direction: column; height: auto; } .sidebar { width: 100%; min-width: 0; } .col-splitter { display: none; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -142,7 +167,8 @@
     </div>
     <div class="ai-ticker" id="aiTicker" title="AI 最近在本界面的操作记录">AI 最近操作：加载中...</div>
     <span id="readonlyBadge" class="badge" style="display:none">局域网只读</span>
-    <div class="view-tools" title="多开子示波器：每个子窗口有独立变量与子图，可拖到其他显示器；也可本页拼盘或把网页缩小平铺">
+    <button id="btnHallLearn" class="primary" style="font-weight:700;padding:6px 12px" onclick="openHallModal()" title="霍尔顺序自学习（手转/通电）、霍尔真实角度与观测角度核对、自动生成零偏与扇区补偿参数">霍尔自学习 / 补偿</button>
+      <div class="view-tools" title="多开子示波器：每个子窗口有独立变量与子图，可拖到其他显示器；也可本页拼盘或把网页缩小平铺">
       <span class="badge" id="viewBadge">主视图</span>
       <button onclick="openChildWindow()" title="弹出新的独立示波器窗口（默认复制当前波形布局，可拖到副屏）">＋ 新窗口</button>
       <span id="gridBtns" style="display:inline-flex;align-items:center;gap:4px">
@@ -224,7 +250,7 @@
     <div class="card-sec">
       <div class="sec-h"><span>3. 电机控制（SWD 直写）</span></div>
       <div class="form-row" style="margin-top:0">
-        <span class="muted">spd_ref:</span><input id="spdIn" value="1600" style="width:80px">
+        <span class="muted">spd_ref:</span><input id="spdIn" value="1600" title="目标转速安全上限由固件宏 MOTOR_SPD_REF_MAX_RPM 限制（默认 2000 rpm）" style="width:80px">
         <button onclick="writeMotor('spd_ref', Number(document.getElementById('spdIn').value))">写入转速</button>
         <button onclick="writeMotor('run_req', 1)" class="primary">启动</button>
         <button onclick="writeMotor('run_req', 0)" class="danger">停机</button>
@@ -234,7 +260,14 @@
         <button onclick="quickSpd(1000)">1000rpm</button>
         <button onclick="quickSpd(1600)">1600rpm</button>
         <button onclick="quickSpd(2000)">2000rpm</button>
-        <button class="warn" title="注意：25V母线下约2800rpm存在调制电压天花板，冲3000易触发失步与母线泵升！" onclick="quickSpd(3000)">3000⚠</button>
+        <span class="muted" style="font-size:12px" title="固件宏 MOTOR_SPD_REF_MAX_RPM 限制，超过自动钳回上限">(安全限幅 ≤2000rpm)</span>
+      </div>
+      <div class="form-row" style="align-items:center">
+        <label class="muted" style="font-size:12px;cursor:pointer;user-select:none" title="交叉耦合前馈：ud_ff=-ωe·Lq·iq，uq_ff=+ωe·Ld·id。运行时开关 decouple_user_en，立即生效无需重烧，便于 A/B 对比 id 波动与 ud。">
+          <input type="checkbox" id="decoupChk" onchange="toggleDecouple(this.checked)"> d/q 解耦前馈
+        </label>
+        <span class="muted" id="decoupInfo" style="font-size:12px">--</span>
+        <button style="padding:2px 8px;font-size:12px" onclick="addDecoupleChannels()">加入 ud/uq/id 曲线</button>
       </div>
       <div class="form-row">
         <input id="rawVar" list="rawVarList" placeholder="任意变量名写入" style="flex:1">
@@ -327,6 +360,171 @@
 
 <div class="toast" id="toast"></div>
 
+
+<!-- Hall self-learn & compensation modal -->
+<div class="hl-overlay" id="hallModalOverlay" onclick="if(event.target===this)closeHallModal()">
+  <div class="hl-win">
+    <div class="hl-head">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:15px;color:#cfe2ff">霍尔自学习 · 角度核对 · 补偿生成</b>
+        <span id="hlPhasePill" class="hl-pill">--</span>
+        <span id="hlModeBadge" class="badge">编译模式: --</span>
+        <span id="hlErrText" style="color:#ff7b7b;font-size:12px"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px">
+        <button class="danger" onclick="hlAbortAll()" title="立即中止自学习并关闭驱动桥">紧急停机 / 中止</button>
+        <button onclick="closeHallModal()">关闭窗口</button>
+      </div>
+    </div>
+    <div class="hl-body">
+      <div class="hl-banner">
+        <b>安全与使用规则：</b>① 自学习宏集中在 <code class="hl-mono">motor_param.h</code>「霍尔顺序自学习配置」区，分三层：<b>总开关</b> <code class="hl-mono">MOTOR_HALL_LEARN_EN</code>（0关/1开）→ <b>启动方式</b> <code class="hl-mono">MOTOR_HALL_LEARN_START_MODE</code>（Web调试 / 直接上电）→ <b>学习方式</b> <code class="hl-mono">MOTOR_HALL_LEARN_METHOD</code>（手抓 / 通电强拖），改宏需重新编译烧录；
+        ② 自学习与自动补偿结束都会自动停机并保持 MOE=0；写内部 Flash 前固件强制检查驱动桥关闭；
+        ③ Flash 双槽存于程序末尾两页（0x08006E00 / 0x6F00），Keil 重新烧录程序时请选 <b>Erase Sectors（扇区擦除）</b>，勿用全片擦除抹掉自学习记录。
+        ④ 关闭本窗口不会中止正在运行的后台补偿任务，但任务结束会自动停机。
+        ⑤ <b>6 扇区宽度自学习</b>（相序自学习成功后自动接续，或下方单独按钮）：用闭环稳速（默认 1000 rpm）实测 6 个扇区真实宽度生成 6 个偏移；存 Flash 时会连同当前 <code class="hl-mono">hall_compensation</code> 零偏和相序一起写 V2 双槽，上电自动加载（扇区表合法性校验不过则回退宏默认），学完保持停机。
+      </div>
+      <div id="hlApiErr" class="muted" style="margin-bottom:6px;color:#ffb84d"></div>
+
+      <div class="hl-grid">
+        <!-- Card 1: sequence self-learn -->
+        <div class="card-sec">
+          <div class="sec-h"><span>① 霍尔顺序自学习（生成霍尔顺序）</span><span id="hlSeqIdLbl" class="badge">Flash seq: -</span></div>
+          <div class="hl-kv" style="margin-bottom:4px">
+            当前 RAM 顺序（state 1 起正向）：<b id="hlRamSeqStr" style="color:#7cc0ff">--</b>
+            <span class="muted">（packed=<span id="hlRamPackedHex">--</span>）</span>
+          </div>
+          <div id="hlSeqBoxes" style="margin-bottom:6px">--</div>
+          <div id="hlBootModeBox" style="margin:6px 0;padding:6px 8px;border-radius:5px;border:1px solid var(--border);font-size:12px;line-height:1.5">模式读取中…</div>
+          <div class="form-row">
+            <label>本次自学习方式：</label>
+            <select id="hlLearnModeSel" style="min-width:230px" onchange="hlUpdateStartBtnText()">
+              <option value="0">跟随宏默认 MOTOR_HALL_LEARN_METHOD</option>
+              <option value="2">通电强拖（自动定位慢拖）</option>
+              <option value="1">手抓（手动拨动转子）</option>
+            </select>
+          </div>
+          <div class="form-row" style="margin-top:3px">
+            <label>手转方向：</label>
+            <select id="hlLearnDir"><option value="1">+1（手拨正方向 = 正向顺序）</option><option value="-1">-1（手拨方向相反时选 -1）</option></select>
+            <label title="学习成功自动写入 Flash 双槽"><input type="checkbox" id="hlAutoSave" checked>自动存 Flash</label>
+            <label title="勾选后 Flash 同时保存当前零偏和扇区几何；不勾则只存顺序，避免未校准参数覆盖"><input type="checkbox" id="hlSaveComp">顺带存补偿</label>
+          </div>
+          <div class="btn-row">
+            <button class="primary" id="hlBtnStartLearn" onclick="hlStartLearn()">开始自学习</button>
+            <button class="warn" onclick="hlDoAction({action:'abort'})">中止学习</button>
+          </div>
+          <div class="hint" id="hlLearnHint">进度：--</div>
+          <hr style="border:none;border-top:1px dashed var(--border);margin:7px 0">
+          <div class="hl-kv">学习/候选顺序：<b id="hlCandSeqStr" style="color:#5be38a">--</b></div>
+          <div id="hlLiveResult" style="display:none;margin:6px 0;padding:7px 9px;border-radius:5px;border:1px solid;font-size:13px;font-weight:600;line-height:1.45"></div>
+          <div class="form-row">
+            <span class="muted">手动指定 / 应用候选：</span>
+            <input id="hlPackedInput" style="width:215px;font-family:Consolas,monospace" placeholder="hex如0x326451 或 1,5,4,6,2,3">
+            <button onclick="hlFillLearnedToInput()">填入学习结果</button>
+            <button onclick="hlFillRamToInput()">填入当前RAM</button>
+          </div>
+          <div class="btn-row">
+            <button onclick="hlApplyPacked('apply_ram')" title="写入 RAM 的 s_step_map，断电失效">应用到 RAM</button>
+            <button class="primary" onclick="hlApplyPacked('save_flash')" title="先确认停稳再写 Flash V2 双槽">应用并写入 Flash</button>
+            <button onclick="hlDoAction({action:'reload_flash'})">从 Flash 重读</button>
+            <button onclick="hlDoAction({action:'default_ram'})">恢复默认顺序(RAM)</button>
+          </div>
+        </div>
+
+        <!-- Card 3 (placed right col first row): auto compensation -->
+        <div class="card-sec">
+          <div class="sec-h"><span>③ 自动生成补偿参数（零偏 / ud≈0 / 几何）</span><span id="hlJobStatePill" class="hl-pill">空闲</span></div>
+          <div class="hl-grid-3">
+            <label class="muted">粗调转速 rpm<br><input id="hlCalRpm" type="number" value="200" style="width:100%;margin-top:2px"></label>
+            <label class="muted">精调目标转速 rpm<br><input id="hlUdRpm" type="number" value="600" style="width:100%;margin-top:2px"></label>
+            <label class="muted">几何测量转速 rpm<br><input id="hlGeomRpm" type="number" value="600" style="width:100%;margin-top:2px"></label>
+          </div>
+          <div class="form-row">
+            <label title="ud≈0 精调时正反向各测一次取平均，消除负载转矩角"><input type="checkbox" id="hlBidir">正反向平均</label>
+            <label title="全流程完成后把顺序+补偿写进 Flash"><input type="checkbox" id="hlSaveFlash">完成后存 Flash</label>
+            <label title="仅在勾选扇区几何时生效"><input type="checkbox" id="hlEnSector" checked>开启扇区补偿</label>
+          </div>
+          <div class="btn-row">
+            <button onclick="hlStartCal('zero_coarse')" title="angle_mode=1 Iq强拖观测粗零偏，适合首次上电">1. 粗零偏(强拖)</button>
+            <button onclick="hlStartCal('ud_fine')" title="闭环稳态搜索 hall_compensation 使 ud_q15≈0，结果最准">2. 闭环 ud≈0 精调</button>
+            <button onclick="hlStartCal('geometry')" title="在闭环目标转速下测 6 扇区实际宽度，生成 ofs/scale">3. 扇区几何测量</button>
+          </div>
+          <div class="btn-row">
+            <button class="primary" onclick="hlStartCal('full_auto')" style="font-weight:700">一键全流程（顺序→粗零偏→ud≈0→几何）</button>
+            <button class="danger" onclick="hlCalCancel()">取消补偿并停机</button>
+          </div>
+          <div class="hint muted">全流程默认包含顺序自学习（宏 mode=1/2 时），可勾选跳过： <label><input type="checkbox" id="hlDoLearn" checked>顺序自学习</label></div>
+          <div class="hl-bar"><div id="hlJobBar"></div></div>
+          <div class="hl-kv"><span id="hlJobStage">空闲</span> · <span id="hlJobProg">0%</span> · <span id="hlJobMsg" style="color:#8fd3ff">--</span></div>
+          <div id="hlJobOut" class="hl-pre" style="display:none;margin-top:4px"></div>
+          <div class="btn-row">
+            <button onclick="hlSaveCurrentRamToFlash()" title="把当前 RAM 里的顺序和零偏/几何参数一起写入 Flash">保存当前 RAM 参数到 Flash</button>
+            <button onclick="hlExportMacros()" title="复制 MOTOR_HALL_COMPENSATION 与 s_step_map 宏/数组定义">导出 C 参数代码</button>
+          </div>
+          <div id="hlExportBox" class="hl-pre" style="display:none;margin-top:5px"></div>
+        </div>
+      </div>
+
+      <!-- Card 2: angle verification & sector geometry -->
+      <div class="card-sec">
+        <div class="sec-h">
+          <span>② 霍尔真实角度与观测/控制角度核对（实时）</span>
+          <span style="font-weight:400;font-size:11.5px" id="hlMotorLine" class="muted">--</span>
+        </div>
+        <div class="hl-grid">
+          <div>
+            <div class="hl-grid-3">
+              <div class="hl-kv">控制角 dbg_angle<br><b id="hlAngCtrl" style="font-size:15px;color:#7cc0ff">--</b></div>
+              <div class="hl-kv">霍尔插值原始角<br><b id="hlAngRaw" style="font-size:15px;color:#3ddc84">--</b></div>
+              <div class="hl-kv">加零偏后霍尔角<br><b id="hlAngComp" style="font-size:15px;color:#ffb84d">--</b></div>
+            </div>
+            <div class="hl-grid-3" style="margin-top:4px">
+              <div class="hl-kv">控制 − 原始霍尔<br><b id="hlDiffRaw">--</b></div>
+              <div class="hl-kv">控制 − 补偿霍尔<br><b id="hlDiffComp">--</b></div>
+              <div class="hl-kv">ud_q15（目标≈0）<br><b id="hlUdVal" style="font-size:14px">--</b></div>
+            </div>
+            <div class="hl-kv" style="margin-top:4px">
+              当前零偏 hall_compensation = <b id="hlCurComp" style="color:#7cc0ff">--</b>（<span id="hlCurCompDeg">--</span>°）<br>
+              手动改零偏：<input id="hlCompInput" type="number" style="width:100px"> counts
+              <button onclick="hlWriteCompManual()">写入 RAM</button>
+              <button onclick="hlToggleSectorComp()" id="hlBtnSectorEn">扇区补偿: --</button>
+            </div>
+            <div class="hl-kv muted" style="font-size:11.5px;margin-top:3px">
+              CAL 粗调参考：均值 <b id="hlCalMean">--</b>°（n=<span id="hlCalN">0</span>），最新边沿粗值 <b id="hlCalCoarse">--</b>°，方向 cal_hall_dir=<span id="hlCalDir">0</span><br>
+              原始引脚 hall=<span id="hlRawHall">-</span> 滤波 hall=<span id="hlFltHall">-</span> valid=<span id="hlHallValid">-</span> 序列错误计数=<span id="hlSeqErrCnt">0</span>
+            </div>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted)"><span>蓝线：控制−补偿霍尔角差(°) | 绿线：ud_q15(缩放)</span><span>最近约 2 分钟窗口</span></div>
+            <canvas id="hlErrCanvas" style="width:100%;height:108px;background:#101820;border:1px solid var(--border);border-radius:5px"></canvas>
+          </div>
+        </div>
+        <table class="hl-table" id="hlSecTable">
+          <thead><tr><th>step</th><th>对应霍尔 state</th><th>实测扇区宽度(°)</th><th>偏差 vs 60°</th><th>ofs (Q16 counts)</th><th>scale (Q8, 256中性)</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="btn-row">
+          <button onclick="hlApplyMeasuredGeom()" title="用表格当前实测的稳态扇区宽度立即计算并写入 RAM（不转动电机）">按当前实测宽度生成几何补偿(RAM)</button>
+          <button onclick="hlAddScopeChannels()" title="把 ud/uq/id/iq 与转速加到主示波器持续观测">加入主示波器曲线(ud/uq/电流)</button>
+        </div>
+        <div style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:rgba(61,139,255,0.05)">
+          <div class="form-row" style="margin-bottom:4px">
+            <b>6 扇区偏移自学习（固件闭环稳速测宽）</b>
+            <label>目标稳速 rpm：<input id="hlSecRpm" type="number" value="1000" min="300" max="2000" style="width:76px"></label>
+          </div>
+          <div class="btn-row">
+            <button class="primary" onclick="hlStartSecLearn(true)" title="闭环加速到目标转速稳速后测 12 圈平均扇区宽度，校验通过后连同当前零偏、相序写入 Flash V2 双槽；上电自动加载">6 扇区自学习 + 存 Flash</button>
+            <button onclick="hlStartSecLearn(false)" title="同样闭环稳速测宽并立即应用到 RAM，但不写 Flash（掉电恢复）">6 扇区自学习（仅 RAM）</button>
+          </div>
+          <div class="hint muted" style="margin-top:4px">无需开启相序自学习总开关 <code>MOTOR_HALL_LEARN_EN</code>（直接用当前相序闭环测宽）。相序自学习成功（且开自动存 Flash）也会自动接续这一步。学习中可随时点“中止”停机。</div>
+          <div class="hl-kv" id="hlSecLearnLine" style="margin-top:4px;font-size:12px;color:#9fd0ff">扇区自学习状态：--</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const URL_QS = new URLSearchParams(location.search);
 const VIEW_ID = (URL_QS.get('view') || 'main').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'main';
@@ -370,7 +568,14 @@ async function uiCmd(cmd, args={}) {
   const bodyArgs = Object.assign({}, args || {});
   if (!bodyArgs.view_id) bodyArgs.view_id = VIEW_ID;
   const r = await req('/api/ui', 'POST', {cmd, args: bodyArgs});
-  if (!r.ok) toast(r.error || '操作失败', true);
+  if (!r.ok) {
+    toast(r.error || '操作失败', true);
+    const errEl = document.getElementById('hlApiErr');
+    if (errEl && typeof hallModalOpen !== 'undefined' && hallModalOpen) {
+      errEl.textContent = '操作失败：' + (r.error || '未知错误');
+      window._hlErrHoldUntil = Date.now() + 6000;
+    }
+  }
   return r;
 }
 
@@ -441,6 +646,23 @@ async function refreshState() {
   } catch (e) { console.error(e); }
 }
 
+async function toggleDecouple(on) {
+  try {
+    const r = await uiCmd('write', { writes: { decouple_user_en: on ? 1 : 0 } });
+    if (!r || !r.ok) return;
+    toast(on ? '已开启 d/q 解耦前馈请求（霍尔闭环锁相后生效）' : '已关闭 d/q 解耦前馈（前馈平滑衰减到 0）');
+    pollMotor();
+  } catch (e) { toast('解耦开关异常: ' + e, true); }
+}
+
+function addDecoupleChannels() {
+  const want = ['g_il.ud_q15', 'g_il.uq_q15', 'g_il.id', 'g_il.iq'];
+  const list = channels.map(c => ({ name: c.name, group: c.group, scale: c.scale, offset: c.offset, unit: c.unit }));
+  const have = list.map(c => c.name);
+  for (const w of want) if (!have.includes(w)) list.push({ name: w });
+  uiCmd('set_channels', { channels: list, replace: true }).then(refreshState);
+}
+
 async function pollMotor() {
   try {
     const r = await req('/api/motor');
@@ -465,6 +687,16 @@ async function pollMotor() {
       document.getElementById('kFault').style.color = (m.fault_code || (ff & 0x40) || m.stop_reason) ? '#ff5c5c' : '#e6edf3';
       document.getElementById('kFaultSub').textContent = `flags=${ff} (0x${Number(ff).toString(16).toUpperCase()})  udc_fault=${m.udc_fault ?? 0}`;
       document.getElementById('motorInfo').textContent = `spd_ref=${m.spd_ref ?? '?'}  run_req=${m.run_req ?? '?'}  moe=${m['g_board.moe_on'] ?? '?'}  rpm=${rpm ?? '?'}  fault=${m.fault_code ?? '?'}`;
+      const dChk = document.getElementById('decoupChk');
+      const dInfo = document.getElementById('decoupInfo');
+      if (dChk && m.decouple_user_en !== undefined && document.activeElement !== dChk) {
+        dChk.checked = Number(m.decouple_user_en) !== 0;
+      }
+      if (dChk && m.decouple_user_en === undefined) {
+        dInfo.textContent = '当前固件未编入解耦（需烧录 MOTOR_DECOUPLE_EN=1）';
+      } else if (dInfo) {
+        dInfo.textContent = `生效=${m['g_il.decouple_en'] ?? 0}  ud_ff=${m['g_il.ud_ff'] ?? 0}  uq_ff=${m['g_il.uq_ff'] ?? 0}`;
+      }
       if (document.activeElement !== document.getElementById('spdIn') && m.spd_ref !== undefined) {
         document.getElementById('spdIn').value = m.spd_ref;
       }
@@ -876,7 +1108,15 @@ async function writeMotor(name, value) {
     motorConfirmed = true;
   }
   const r = await uiCmd('write', {name, value});
-  if (r.ok) pollMotor();
+  if (r.ok) {
+    const cl = r.result && r.result.clamped;
+    if (cl && cl[name]) {
+      const c = cl[name];
+      toast(`${name} 超限已安全限幅：${c.requested} → ${c.applied}（上限 ±${c.limit}）`, true);
+      if (name === 'spd_ref') document.getElementById('spdIn').value = c.applied;
+    }
+    pollMotor();
+  }
 }
 
 function quickSpd(v) {
@@ -1355,6 +1595,407 @@ initColumnSplitter();
 initSnapPanel();
 applySideVis();
 applyZoom(uiZoom, false);
+
+
+// ---------------- Hall self-learn & compensation modal ----------------
+let hallModalOpen = false, hlTimer = null, hlInfo = null, hlDefaultFilled = false;
+let hlHistErr = [], hlHistUd = [];
+
+function q16Deg(q) { return ((q & 65535) / 65536.0) * 360.0; }
+function wrapQ16(x) { x = Number(x) | 0; return ((x + 32768) & 65535) - 32768; }
+
+function parsePackedText(txt) {
+  const t = String(txt || '').trim();
+  if (!t) return null;
+  if (/^0x[0-9a-fA-F]{1,8}$/.test(t) || /^[0-9a-fA-F]{5,6}$/.test(t)) {
+    const v = parseInt(t.replace(/^0x/i, ''), 16);
+    return isNaN(v) ? null : (v >>> 0);
+  }
+  const nums = (t.match(/\d+/g) || []).map(Number);
+  if (nums.length !== 6) return null;
+  const r = nums.indexOf(1);
+  if (r < 0) return null;
+  let pk = 0;
+  for (let k = 0; k < 6; k++) pk |= (nums[(r + k) % 6] & 15) << (4 * k);
+  return pk >>> 0;
+}
+
+function seqBoxesHtml(states) {
+  if (!states || !states.length) return '<span class="muted">--</span>';
+  return states.map((s, i) => `<div class="seq-step"><b>${s}</b><span>step ${i}</span></div>`).join('<span style="color:#5f7892">→</span>');
+}
+
+function hlScheduleNext(ms) {
+  if (hlTimer) { clearTimeout(hlTimer); hlTimer = null; }
+  if (hallModalOpen) hlTimer = setTimeout(() => { hlRefresh(); }, ms);
+}
+
+function openHallModal() {
+  document.getElementById('hallModalOverlay').style.display = 'flex';
+  hallModalOpen = true;
+  hlDefaultFilled = false;
+  const sel = document.getElementById('hlLearnModeSel');
+  if (sel) sel.value = '2';
+  if (hlTimer) { clearTimeout(hlTimer); hlTimer = null; }
+  hlRefresh();
+}
+
+function closeHallModal() {
+  document.getElementById('hallModalOverlay').style.display = 'none';
+  hallModalOpen = false;
+  if (hlTimer) { clearTimeout(hlTimer); hlTimer = null; }
+}
+
+async function hlRefresh() {
+  if (!hallModalOpen) return;
+  let nextMs = 400;
+  try {
+    const r = await req('/api/ui', 'POST', {cmd: 'hall_learn_info', args: {}});
+    const errEl = document.getElementById('hlApiErr');
+    if (!r.ok) { errEl.textContent = '状态读取提示：' + (r.error || ''); }
+    else {
+      if (Date.now() > (window._hlErrHoldUntil || 0)) errEl.textContent = '';
+      hlRender(r.result);
+      const d = r.result;
+      const busy = (d.phase >= 1 && d.phase <= 4) || (d.comp_job && d.comp_job.running);
+      nextMs = busy ? 150 : 400;
+    }
+  } catch (e) { console.error(e); }
+  hlScheduleNext(nextMs);
+}
+
+function hlRender(d) {
+  hlInfo = d;
+  const phPill = document.getElementById('hlPhasePill');
+  phPill.textContent = d.phase_text + (d.phase === 6 && d.err ? ' (err=' + d.err + ')' : '');
+  phPill.className = 'hl-pill ' + (d.phase === 5 ? 'ok' : (d.phase === 6 ? 'bad' : ((d.phase >= 1 && d.phase <= 4) || d.phase === 7 ? 'run' : '')));
+  const webDbg = (d.web_dbg === 0) ? 0 : 1;
+  const learnEn = (d.learn_en !== undefined && d.learn_en !== null) ? (d.learn_en ? 1 : 0) : (d.mode !== 0 ? 1 : 0);
+  document.getElementById('hlModeBadge').textContent = !learnEn ? '自学习总开关已关闭(EN=0)' : ((webDbg ? 'Web调试(上电待命)' : '直接上电(延时自动学)') + ' · 宏默认方式: ' + (d.mode === 1 ? '手抓' : (d.mode === 2 ? '通电强拖' : d.mode_text)));
+  const bb = document.getElementById('hlBootModeBox');
+  if (!learnEn) {
+    bb.style.background = 'rgba(255,90,90,0.12)'; bb.style.borderColor = '#ff5a5a'; bb.style.color = '#ffc8c8';
+    bb.innerHTML = '<b>自学习总开关已关闭</b>（<code>MOTOR_HALL_LEARN_EN = 0</code>）：本固件按普通电机固件运行（上电 <code>run_req=1</code> 正常闭环自启动），上方相序自学习按钮已禁用（下方「6 扇区自学习」不受此开关限制，可直接闭环测宽）。如需相序自学习，把 <code>MOTOR_HALL_LEARN_EN</code> 改为 <code>1</code> 重新编译烧录。';
+  } else if (webDbg) {
+    bb.style.background = 'rgba(61,139,255,0.12)'; bb.style.borderColor = '#3d8bff'; bb.style.color = '#cfe6ff';
+    bb.innerHTML = '<b>开启自学习 · Web 上位机调试</b>（<code>MOTOR_HALL_LEARN_EN=1</code>，<code>START_MODE = START_WEB</code>）：上电电机原地待命（<code>run_req=0</code>）不自动转；在下方选「手抓」或「通电强拖」（默认跟随宏 <code>MOTOR_HALL_LEARN_METHOD</code>），点「开始自学习」才开始，实时显示进度与候选顺序。学完停机、顺序留在 RAM，可直接去主界面启动正常电机验证。';
+  } else {
+    bb.style.background = 'rgba(255,170,40,0.12)'; bb.style.borderColor = '#ffaa28'; bb.style.color = '#ffe0b0';
+    bb.innerHTML = '<b>开启自学习 · 直接上电自学习</b>（<code>MOTOR_HALL_LEARN_EN=1</code>，<code>START_MODE = START_POWERON</code>）：上电延时约 2s 后自动按宏 <code>MOTOR_HALL_LEARN_METHOD</code>（' + (d.mode === 1 ? '手抓' : '通电强拖') + '）自学习一次，无需开 Web 点按钮；学完自动停机，顺序留在 RAM 并按宏设置决定是否写 Flash。';
+  }
+  const btnStart = document.getElementById('hlBtnStartLearn');
+  if (btnStart) btnStart.disabled = (learnEn === 0);
+  hlUpdateStartBtnText();
+  document.getElementById('hlErrText').textContent = (d.err !== 0 && d.phase !== 5) ? ('最近错误：' + d.err_text) : '';
+  document.getElementById('hlSeqIdLbl').textContent = 'Flash seq: ' + d.seq_id;
+
+  document.getElementById('hlRamSeqStr').textContent = d.seq_str || '--';
+  document.getElementById('hlRamPackedHex').textContent = d.packed_hex;
+  document.getElementById('hlSeqBoxes').innerHTML = seqBoxesHtml(d.states_by_step);
+  document.getElementById('hlCandSeqStr').textContent = d.learned_seq_str + (d.learned_valid ? ('  (' + d.learned_hex + ')') : '');
+  document.getElementById('hlLearnHint').innerHTML =
+    `圈数进度 <b>${d.laps}/3</b> · 已采边沿 <b>${d.edges}</b> · 候选 packed <code class="hl-mono">${d.learned_hex}</code><br>` +
+    `<span class="muted">宏层级提示：<code>MOTOR_HALL_LEARN_EN</code> 控制自学习总开关；开启后 <code>MOTOR_HALL_LEARN_START_MODE</code> 选 Web 调试或上电自动；<code>MOTOR_HALL_LEARN_METHOD</code> 选默认手抓或通电强拖（Web 调试时也可在下拉框临时改，无需改宏）。</span>`;
+  const lr = document.getElementById('hlLiveResult');
+  if (d.phase >= 1 && d.phase <= 4) {
+    lr.style.display = 'block'; lr.style.color = '#8fd0ff'; lr.style.borderColor = '#3d8bff'; lr.style.background = 'rgba(61,139,255,0.10)';
+    lr.textContent = '【正在自学习】圈数进度 ' + d.laps + '/3 · 已采 ' + d.edges + ' 边沿' + ((d.learned_valid && d.laps >= 1) ? (' · 实时识别候选顺序：' + d.learned_seq_str) : '（第 1 圈模板闭环后此处实时显示顺序）');
+  } else if (d.phase === 7) {
+    const s7 = d.sec_learn || {};
+    lr.style.display = 'block'; lr.style.color = '#8fd0ff'; lr.style.borderColor = '#3d8bff'; lr.style.background = 'rgba(61,139,255,0.10)';
+    lr.textContent = '【相序已学成 → 6 扇区宽度自学习中】' + (s7.phase_text || '') + '（进度 ' + (s7.progress || 0) + '%，目标 ' + (s7.rpm || '--') + ' rpm）';
+  } else if (d.phase === 5) {
+    lr.style.display = 'block'; lr.style.color = '#6ef29a'; lr.style.borderColor = '#3ddc84'; lr.style.background = 'rgba(61,220,132,0.10)';
+    lr.textContent = '【自学习完成】生成顺序：' + d.learned_seq_str + '（packed=' + d.learned_hex + '），已应用到 RAM' + (d.auto_save ? ' 并已自动写入 Flash 双槽。' : '（未写 Flash，可手动点下方按钮持久化）。');
+  } else if (d.phase === 6) {
+    lr.style.display = 'block'; lr.style.color = '#ff8080'; lr.style.borderColor = '#ff6060'; lr.style.background = 'rgba(255,96,96,0.10)';
+    lr.textContent = '【自学习失败/中止】原因：' + d.err_text + '（已停机保护，修正后可重新点击开始）';
+  } else {
+    lr.style.display = 'none';
+  }
+  const ls = document.getElementById('hlLearnDir');
+  if (document.activeElement !== ls) ls.value = (d.dir < 0 ? '-1' : '1');
+
+  const sl = d.sec_learn || {};
+  const slEl = document.getElementById('hlSecLearnLine');
+  if (slEl) {
+    if (!sl.supported) {
+      slEl.textContent = '扇区自学习状态：当前运行固件不支持（缺少 g_hall_sec_*，请烧录最新固件后重新载入符号）';
+      slEl.style.color = '#ffb84d';
+    } else {
+      const mt = (sl.mean_ticks && sl.mean_ticks.some(x => x > 0)) ? (' · 实测平均 ticks [' + sl.mean_ticks.join(', ') + ']') : '';
+      slEl.textContent = '扇区自学习状态：' + sl.phase_text + ' · 进度 ' + sl.progress + '%' + (sl.err ? (' · 原因：' + sl.err_text) : '') + mt;
+      slEl.style.color = (sl.phase === 4) ? '#6ef29a' : ((sl.phase === 5) ? '#ff8080' : '#9fd0ff');
+    }
+  }
+
+  // Card 2 values
+  const m = d.motor, a = d.angles;
+  document.getElementById('hlMotorLine').textContent =
+    `rpm=${m.rpm} (ref=${m.spd_ref})  run=${m.run_req}  moe=${m.moe_on}  foc_lock=${m.foc_lock}  fault=${m.fault_code}`;
+  document.getElementById('hlAngCtrl').textContent = a.ctrl_deg.toFixed(2) + '°';
+  document.getElementById('hlAngRaw').textContent = a.hall_raw_deg.toFixed(2) + '°';
+  document.getElementById('hlAngComp').textContent = a.hall_comp_deg.toFixed(2) + '°';
+  document.getElementById('hlDiffRaw').textContent = (a.ctrl_minus_hall_raw_deg >= 0 ? '+' : '') + a.ctrl_minus_hall_raw_deg.toFixed(2) + '°';
+  document.getElementById('hlDiffComp').textContent = (a.ctrl_minus_hall_comp_deg >= 0 ? '+' : '') + a.ctrl_minus_hall_comp_deg.toFixed(2) + '°';
+  const udEl = document.getElementById('hlUdVal');
+  udEl.textContent = m.ud_q15 + (m.foc_lock ? (Math.abs(m.ud_q15) < 150 ? ' ✓接近0' : ' (偏大)') : '');
+  udEl.style.color = (m.foc_lock && Math.abs(m.ud_q15) < 150) ? '#5be38a' : '#ffb84d';
+  document.getElementById('hlCurComp').textContent = d.hall_compensation;
+  document.getElementById('hlCurCompDeg').textContent = d.hall_comp_deg.toFixed(2);
+  const ci = document.getElementById('hlCompInput');
+  if (document.activeElement !== ci) ci.value = d.hall_compensation;
+  const btnSE = document.getElementById('hlBtnSectorEn');
+  btnSE.textContent = '扇区补偿: ' + (d.sector_comp_en ? '开启(点击关闭)' : '关闭(点击开启)');
+  btnSE.className = d.sector_comp_en ? 'primary' : '';
+  document.getElementById('hlCalMean').textContent = d.cal.zero_mean_deg.toFixed(2);
+  document.getElementById('hlCalN').textContent = d.cal.zero_n;
+  document.getElementById('hlCalCoarse').textContent = d.cal.zero_coarse_deg.toFixed(2);
+  document.getElementById('hlCalDir').textContent = d.cal.dir;
+  document.getElementById('hlRawHall').textContent = d.hall_raw_state;
+  document.getElementById('hlFltHall').textContent = d.hall_state;
+  document.getElementById('hlHallValid').textContent = d.hall_valid;
+  document.getElementById('hlSeqErrCnt').textContent = d.hall_seq_err_cnt;
+
+  // sector table
+  const tb = document.querySelector('#hlSecTable tbody');
+  let html = '';
+  for (let i = 0; i < 6; i++) {
+    const st = d.states_by_step[i] || '-';
+    const wdeg = d.sector_width_deg[i] || 0;
+    const er = d.sector_err_deg[i] || 0;
+    const ec = Math.abs(er) > 8 ? 'color:#ffb84d' : '';
+    const os = d.ofs_signed[i];
+    const ofsDeg = (os * 360.0 / 65536.0).toFixed(2);
+    html += `<tr><td>${i}</td><td>${st}</td><td style="${ec}">${wdeg.toFixed(2)}</td><td style="${ec}">${(er>=0?'+':'') + er.toFixed(2)}</td><td>${os} (${ofsDeg}°)</td><td>${d.scale_q8[i]}</td></tr>`;
+  }
+  tb.innerHTML = html;
+
+  // mini chart
+  hlHistErr.push(a.ctrl_minus_hall_comp_deg);
+  hlHistUd.push(m.ud_q15);
+  if (hlHistErr.length > 300) { hlHistErr.shift(); hlHistUd.shift(); }
+  hlDrawCanvas();
+
+  // job status
+  const j = d.comp_job || {};
+  const jp = document.getElementById('hlJobStatePill');
+  jp.textContent = j.running ? '运行中' : (j.stage || '空闲');
+  jp.className = 'hl-pill ' + (j.running ? 'run' : (j.stage === '完成' ? 'ok' : (j.stage === '失败' ? 'bad' : '')));
+  document.getElementById('hlJobBar').style.width = Math.round((j.progress || 0) * 100) + '%';
+  document.getElementById('hlJobStage').textContent = j.stage || '空闲';
+  document.getElementById('hlJobProg').textContent = Math.round((j.progress || 0) * 100) + '%';
+  document.getElementById('hlJobMsg').textContent = j.msg || '';
+  const out = document.getElementById('hlJobOut');
+  if (j.error) {
+    out.style.display = 'block';
+    out.style.color = '#ff7b7b';
+    out.textContent = '失败原因：' + j.error;
+  } else if (j.result) {
+    out.style.display = 'block';
+    out.style.color = '#d6e6f7';
+    const lines = [];
+    if (j.result.learn_states) lines.push('自学习霍尔顺序: ' + j.result.learn_states.join(' → '));
+    if (j.result.zero_coarse_q16 !== undefined) lines.push(`粗零偏: ${j.result.zero_coarse_q16} (${j.result.zero_coarse_deg}°)`);
+    if (j.result.ud_fine_q16 !== undefined) lines.push(`精调 hall_compensation: ${j.result.ud_fine_q16} (${j.result.ud_fine_deg}°)`);
+    if (j.result.width_deg) lines.push('几何扇区宽度(°): ' + j.result.width_deg.join(', ') + `  测量转速≈${j.result.geom_rpm_meas} rpm, sector_en=${j.result.sector_en}`);
+    if (j.result.flash_saved !== undefined) lines.push('写入 Flash: ' + (j.result.flash_saved ? ('是 seq_id=' + j.result.flash_seq_id) : '否（仅 RAM）'));
+    if (j.result.warnings && j.result.warnings.length) lines.push('警告:\n - ' + j.result.warnings.join('\n - '));
+    out.textContent = lines.join('\n') || JSON.stringify(j.result);
+  } else {
+    out.style.display = 'none';
+  }
+  document.getElementById('hlBtnStartLearn').disabled = !!j.running;
+}
+
+function hlDrawCanvas() {
+  const c = document.getElementById('hlErrCanvas');
+  if (!c || !hallModalOpen) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 400, h = c.clientHeight || 108;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = '#283849'; ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+  function line(arr, scale, color) {
+    if (arr.length < 2) return;
+    ctx.strokeStyle = color; ctx.lineWidth = 1.4; ctx.beginPath();
+    const n = arr.length;
+    for (let i = 0; i < n; i++) {
+      const x = (i / 299) * w;
+      const y = h / 2 - Math.max(-1, Math.min(1, arr[i] / scale)) * (h * 0.44);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke(); ctx.lineWidth = 1;
+  }
+  line(hlHistErr, 90, '#4da3ff');
+  line(hlHistUd, 3000, '#3ddc84');
+}
+
+async function hlDoAction(payload) {
+  const r = await uiCmd('hall_learn_action', payload);
+  if (r.ok && r.result) {
+    toast(r.result.message || '完成', !r.result.success);
+  }
+  hlRefresh();
+  return r;
+}
+
+function hlStartSecLearn(saveFlash) {
+  const rpm = parseInt(document.getElementById('hlSecRpm').value, 10) || 1000;
+  const tip = saveFlash
+    ? ('确认执行 6 扇区宽度自学习并存 Flash？\n电机将自动闭环加速到 ' + rpm + ' rpm 稳速测宽，校验通过后连同当前零偏 hall_compensation 与相序写入 Flash 双槽（先停机再写），学完保持停机。')
+    : ('确认执行 6 扇区宽度自学习（仅写 RAM，不写 Flash）？\n电机将自动闭环加速到 ' + rpm + ' rpm 稳速测宽，结果立即生效，学完保持停机。');
+  if (!confirm(tip)) return;
+  hlDoAction({action: 'sector_learn', save_flash: !!saveFlash, rpm: rpm});
+}
+
+function hlUpdateStartBtnText() {
+  const sel = document.getElementById('hlLearnModeSel');
+  if (!sel) return;
+  const v = parseInt(sel.value, 10) || 0;
+  const macroM = hlInfo ? hlInfo.mode : 2;
+  const eff = v !== 0 ? v : macroM;
+  const label = (eff === 1) ? '手抓' : (eff === 2) ? '通电' : '';
+  document.getElementById('hlBtnStartLearn').textContent = '开始自学习' + (label ? ('（' + label + '）') : '');
+}
+
+function hlStartLearn() {
+  if (hlInfo && hlInfo.learn_en === 0) { toast('自学习总开关已关闭（MOTOR_HALL_LEARN_EN=0），请改宏重烧', true); return; }
+  const selMode = parseInt(document.getElementById('hlLearnModeSel').value, 10) || 0;
+  const macroMode = hlInfo ? hlInfo.mode : 2;
+  const effMode = selMode !== 0 ? selMode : macroMode;
+  const autoSave = document.getElementById('hlAutoSave').checked;
+  if (autoSave && !confirm('已勾选“自动存 Flash”：自学习成功后会写入内部 Flash 最后两页双槽（学习结束会先停机再写）。确认继续？')) return;
+  if (effMode === 0) { toast('当前未指定自学习方式（宏和选择均为 0），请在下拉框选通电或手抓', true); return; }
+  if (effMode === 1) toast('已启动手抓自学习：请用手均匀拨动转子连续转 3 圈以上');
+  else toast('已下发通电自学习：先 Id 定位 0.3s，再自动慢拖采集，观察进度与实时顺序');
+  hlDoAction({
+    action: 'start',
+    mode: selMode,
+    dir: parseInt(document.getElementById('hlLearnDir').value, 10) || 1,
+    auto_save: autoSave,
+    save_comp: document.getElementById('hlSaveComp').checked,
+  });
+}
+
+function hlAbortAll() { hlDoAction({action: 'abort'}); }
+
+function hlFillLearnedToInput() {
+  if (!hlInfo || !hlInfo.learned_valid) { toast('当前无有效学习候选结果', true); return; }
+  document.getElementById('hlPackedInput').value = hlInfo.learned_states.join(',');
+}
+function hlFillRamToInput() {
+  if (!hlInfo) return;
+  document.getElementById('hlPackedInput').value = hlInfo.states_by_step.join(',');
+}
+
+function hlApplyPacked(action) {
+  const raw = document.getElementById('hlPackedInput').value.trim();
+  let pk = null;
+  if (raw) {
+    pk = parsePackedText(raw);
+    if (pk === null) { toast('无法解析顺序输入：请输入 6 个状态如 1,5,4,6,2,3 或 hex 0x326451', true); return; }
+  } else if (hlInfo && hlInfo.learned_valid) {
+    pk = hlInfo.learned_packed;
+  } else {
+    toast('请输入候选顺序，或先完成一次自学习', true); return;
+  }
+  const tip = action === 'save_flash'
+    ? '将先远程停机并确认转速接近 0、MOE=0，然后把顺序 0x' + pk.toString(16).toUpperCase() + ' 应用并写入 Flash 双槽。\n确认继续？'
+    : '把顺序 0x' + pk.toString(16).toUpperCase() + ' 应用到 RAM（会停机、不写 Flash），确认？';
+  if (!confirm(tip)) return;
+  const p = {action: action, packed: pk};
+  if (action === 'save_flash') p.save_comp = document.getElementById('hlSaveComp').checked;
+  hlDoAction(p);
+}
+
+function hlWriteCompManual() {
+  const v = parseInt(document.getElementById('hlCompInput').value, 10);
+  if (isNaN(v)) { toast('零偏请输入整数 Q16 counts', true); return; }
+  hlDoAction({action: 'apply_comp', hall_compensation: wrapQ16(v)});
+}
+
+function hlToggleSectorComp() {
+  const en = hlInfo ? !hlInfo.sector_comp_en : true;
+  hlDoAction({action: 'set_sector_en', enabled: en});
+}
+
+function hlApplyMeasuredGeom() {
+  if (!confirm('将按当前表格中的实测扇区宽度计算 ofs/scale 并写入 RAM（不转动电机、不写 Flash），确认？')) return;
+  hlDoAction({action: 'preview_geom_current', apply: true, enabled: document.getElementById('hlEnSector').checked});
+}
+
+async function hlStartCal(kind) {
+  if (hlInfo && hlInfo.comp_job && hlInfo.comp_job.running) { toast('已有补偿任务在运行，请先取消或等待完成', true); return; }
+  const names = {zero_coarse: '零偏粗调（CAL Iq 强拖，电机会转动）', ud_fine: '闭环 ud≈0 零偏精调（电机会转动并扫描零偏）',
+                 geometry: '扇区几何宽度测量（电机闭环旋转）', full_auto: '一键全流程（电机会依次自学习、强拖粗调、闭环精调、几何测量）'};
+  if (!confirm('即将启动「' + (names[kind] || kind) + '」。\n过程结束后会自动停机；若中途失败/取消会自动回滚参数并停机。\n请确认电机安装稳固、周边无障碍。是否继续？')) return;
+  const payload = {
+    action: 'cal_start', kind: kind,
+    cal_rpm: parseInt(document.getElementById('hlCalRpm').value, 10) || 200,
+    ud_rpm: parseInt(document.getElementById('hlUdRpm').value, 10) || 600,
+    geom_rpm: parseInt(document.getElementById('hlGeomRpm').value, 10) || 600,
+    bidir: document.getElementById('hlBidir').checked,
+    save_flash: document.getElementById('hlSaveFlash').checked,
+    enable_sector: document.getElementById('hlEnSector').checked,
+    do_learn: document.getElementById('hlDoLearn').checked,
+    learn_mode: parseInt(document.getElementById('hlLearnModeSel').value, 10) || 0,
+  };
+  const r = await uiCmd('hall_learn_action', payload);
+  if (r.ok) toast('补偿任务已启动，进度见右侧面板（结束会自动停机）');
+  hlRefresh();
+}
+
+async function hlCalCancel() {
+  await hlDoAction({action: 'cal_cancel'});
+}
+
+function hlSaveCurrentRamToFlash() {
+  if (!hlInfo) return;
+  if (!confirm('确认电机已停稳？将把当前 RAM 顺序（' + hlInfo.seq_str + '）和当前 hall_compensation=' + hlInfo.hall_compensation + '、扇区 ofs/scale 一起写入 Flash 双槽（旧槽保留，按 seq 交替更新）。')) return;
+  hlDoAction({action: 'save_flash', packed: hlInfo.packed, save_comp: true});
+}
+
+function hlExportMacros() {
+  if (!hlInfo) return;
+  const hc = hlInfo.hall_compensation;
+  const txt =
+    `/* 由 JLinkScope Web 导出的霍尔顺序与补偿参数（RAM 实测当前值） */\n` +
+    `/* 正向霍尔序列: ${hlInfo.seq_str}  packed=0x${hlInfo.packed.toString(16).toUpperCase().padStart(6,'0')} */\n` +
+    `#define MOTOR_HALL_COMPENSATION       (${hc})\n` +
+    `static const uint8_t s_default_map[7] = {${hlInfo.step_map.join('u, ')}u};  /* 或直接替换 s_step_map 初值 */\n` +
+    `/* 若使用扇区补偿（需 Web 打开 hall_sector_comp_en）：\n` +
+    `   ofs_q16 = {${hlInfo.ofs_signed.join(', ')}}, scale_q8 = {${hlInfo.scale_q8.join(', ')}} */`;
+  const box = document.getElementById('hlExportBox');
+  box.style.display = 'block';
+  box.textContent = txt;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => toast('C 参数代码已复制到剪贴板')).catch(() => toast('已显示在下方文本框，可手动复制'));
+  } else {
+    toast('已显示在下方文本框，可手动复制');
+  }
+}
+
+async function hlAddScopeChannels() {
+  const add = ['g_il.ud_q15', 'g_il.uq_q15', 'g_il.id', 'g_il.iq'];
+  const list = channels.map(c => ({name: c.name, group: c.group, scale: c.scale, offset: c.offset, unit: c.unit}));
+  const groups = list.map(c => c.group);
+  let g0 = 1;
+  for (let g = 1; g <= 6; g++) { if (!groups.includes(g)) { g0 = g; break; } }
+  add.forEach((n, idx) => {
+    if (!list.some(x => x.name === n)) list.push({name: n, group: g0, scale: (idx < 2 ? 1 : 1/409.6), offset: 0, unit: (idx < 2 ? 'q15' : 'A')});
+  });
+  const titles = Object.assign({}, groupTitles);
+  titles[String(g0)] = 'ud / uq (q15) 与 id / iq (A)';
+  const r = await uiCmd('set_channels', {channels: list, replace: true, titles: titles, start: !!(state && state.sampling)});
+  if (r.ok) { await refreshState(); toast('已把 ud/uq 与 id/iq 加入示波器'); }
+}
+
+document.addEventListener('keydown', function (ev) {
+  if (ev.key === 'Escape' && hallModalOpen) closeHallModal();
+});
 
 // loops
 refreshState().then(loadCsvChips);

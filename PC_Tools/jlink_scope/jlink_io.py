@@ -245,6 +245,7 @@ class ScopeWorker(threading.Thread):
         self.names = list(names)
         self._sess_gen = getattr(self, "_sess_gen", 0) + 1
         self.symbols = symbols_info
+        self._sym_db = symbols_info
         self.blocks = pack_blocks(symbols_info, self.names) if self.names else []
         est_hz = estimate_rate_hz(self.blocks)
         self._est_hz = est_hz
@@ -278,7 +279,9 @@ class ScopeWorker(threading.Thread):
         self.stats = dict(self.stats, trig_state="armed" if cfg else "off")
 
     def _read_sym(self, name):
-        s = self.symbols.get(name) or self._sym_db.get(name)
+        # Prefer the latest symbol DB explicitly passed to read_vars/write_var (_sym_db).
+        # self.symbols may hold an older AXF's addresses from a previous start_sampling().
+        s = self._sym_db.get(name) or self.symbols.get(name)
         if not s:
             raise KeyError("未知符号: " + name)
         raw = self.low.read(s["addr"], s["size"])

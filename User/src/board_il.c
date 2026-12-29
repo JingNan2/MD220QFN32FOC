@@ -12,6 +12,13 @@
 #include "board_spd.h"
 
 BoardIl_t g_il;
+/* 默认关闭：24V/1000~1500rpm 实测前馈乘实测 iq/id 会把纹波注入 ud，使 iq 波动翻倍、相电流毛刺增多。
+   保留 MOTOR_DECOUPLE_EN 编译与 Web 勾选框供手动 A/B 试验；需要默认开启时改回 (MOTOR_DECOUPLE_EN != 0)。 */
+volatile uint8_t decouple_user_en = 0u;
+
+/* Runtime PI gains (init from macros); tunable in RAM via Web/Watch for bench tuning. */
+volatile int32_t cur_kp_q4 = (int32_t)BOARD_CUR_KP_Q4;
+volatile int32_t cur_ki_q8 = (int32_t)BOARD_CUR_KI_STEP_Q8;
 
 /* Current PI integrators in Q8-of-Q15 voltage units (u_q15 = acc >> 8). */
 static int32_t s_int_id_q8;
@@ -139,7 +146,7 @@ RAM_HOT static void Il_ClarkePark(int16_t iu, int16_t iv,
  * @note 令 Umax = BOARD_IL_PCT_MAX/2，满足 Ud² + Uq² ≤ Umax²。
  *       超限时：Uq = sign(Uq)·√(Umax² - Ud²)，仅此分支计算整数平方根。
  */
-RAM_HOT static void Il_LimitVoltage(int32_t *ud_q15, int32_t *uq_q15)
+RAM_FN static void Il_LimitVoltage(int32_t *ud_q15, int32_t *uq_q15)
 {
   const int32_t limit = (int32_t)(BOARD_IL_PCT_MAX >> 1);
   uint32_t room;
@@ -257,6 +264,31 @@ RAM_FN static int16_t Il_FilterFf(int16_t state, int16_t target)
   else if (delta < 0) state = (int16_t)(state - ((-delta + 7) >> 3));
   return state;
 }
+
+/* 放在 Flash（RAM_FN）中执行，避免增加 RAM_HOT 代码段占用；结果直接累加到 ud/uq。 */
+RAM_FN static void Il_DecoupleStep(int16_t id, int16_t iq, int32_t *ud_io, int32_t *uq_io)
+{
+  if (g_il.decouple_en != 0u)
+  {
+    int16_t rpm = g_spd.speed_fb_rpm;
+    uint32_t coefficients = s_ff_k_q16_pack;
+    /* kq 在低 16 位，乘 -Iq 得 Ud_ff；kd 在高 16 位，乘 +Id 得 Uq_ff */
+    int16_t ff_d = (int16_t)Il_ClampFf(-Il_FfTerm(iq, rpm, (uint16_t)coefficients));
+    int16_t ff_q = (int16_t)Il_ClampFf( Il_FfTerm(id, rpm, (uint16_t)(coefficients >> 16)));
+
+    s_ff_ud = Il_FilterFf(s_ff_ud, ff_d);
+    s_ff_uq = Il_FilterFf(s_ff_uq, ff_q);
+  }
+  else
+  {
+    s_ff_ud = Il_FilterFf(s_ff_ud, 0);
+    s_ff_uq = Il_FilterFf(s_ff_uq, 0);
+  }
+  g_il.ud_ff = s_ff_ud;
+  g_il.uq_ff = s_ff_uq;
+  *ud_io += (int32_t)s_ff_ud;
+  *uq_io += (int32_t)s_ff_uq;
+}
 #endif
 
 /* -------------------------------------------------------------------------- */
@@ -272,10 +304,11 @@ RAM_FN static int16_t Il_FilterFf(int16_t state, int16_t target)
  */
 /* Physical current PI in modulation Q15 units (no >>15 on ADC-count error).
    acc_q8 holds integrator voltage Q15 * 256; hard-clamped to the voltage limit. */
-RAM_HOT static int32_t Il_PiRaw(int32_t *acc_q8, int32_t err)
+RAM_HOT static int32_t Il_PiRaw(int32_t *acc_q8, int32_t err,
+                                 int32_t kp_q4, int32_t ki_q8)
 {
   const int32_t lim_q8 = ((int32_t)(BOARD_IL_PCT_MAX >> 1)) << 8;
-  *acc_q8 += (int32_t)BOARD_CUR_KI_STEP_Q8 * err;
+  *acc_q8 += ki_q8 * err;
   if (*acc_q8 > lim_q8)
   {
     *acc_q8 = lim_q8;
@@ -284,7 +317,7 @@ RAM_HOT static int32_t Il_PiRaw(int32_t *acc_q8, int32_t err)
   {
     *acc_q8 = -lim_q8;
   }
-  return (((int32_t)BOARD_CUR_KP_Q4 * err) >> 4) + (*acc_q8 >> 8);
+  return ((kp_q4 * err) >> 4) + (*acc_q8 >> 8);
 }
 
 RAM_HOT static void Il_WindupBack(int32_t *acc_q8, int32_t diff_q15)
@@ -315,6 +348,8 @@ RAM_HOT void BoardIl_Step(int16_t iu, int16_t iv, uint16_t electrical_angle_q16)
   int32_t uq_requested;
   int16_t ualpha;
   int16_t ubeta;
+  int32_t kp_q4;
+  int32_t ki_q8;
 
   /* ---- Step 1: sin/cos + Clarke/Park ---- */
   sin_cos_pack = BoardSvm_CalSinCos((int16_t)electrical_angle_q16);
@@ -325,37 +360,19 @@ RAM_HOT void BoardIl_Step(int16_t iu, int16_t iv, uint16_t electrical_angle_q16)
   g_il.id = id;
   g_il.iq = iq;
 
-  /* ---- Step 2: 两路 PI（物理整定增益） ---- */
-  ud_q15 = Il_PiRaw(&s_int_id_q8, (int32_t)g_il.id_ref - (int32_t)id);
-  uq_q15 = Il_PiRaw(&s_int_iq_q8, (int32_t)g_il.iq_ref - (int32_t)iq);
+  /* ---- Step 2: 两路 PI（物理整定增益，1ms 内不变，进 ISR 读一次局部缓存） ---- */
+  kp_q4 = cur_kp_q4;
+  ki_q8 = cur_ki_q8;
+  ud_q15 = Il_PiRaw(&s_int_id_q8, (int32_t)g_il.id_ref - (int32_t)id, kp_q4, ki_q8);
+  uq_q15 = Il_PiRaw(&s_int_iq_q8, (int32_t)g_il.iq_ref - (int32_t)iq, kp_q4, ki_q8);
   g_il.ud_ff = 0;
   g_il.uq_ff = 0;
 
 #if (BOARD_DECOUPLE_EN != 0)
-  /* 3. 交叉耦合补偿：Ud_ff = -ωe·Lq·Iq，Uq_ff = +ωe·Ld·Id。
-   *    这里只补偿两项交叉耦合，不包含永磁体反电动势 ωe·ψf。
-   *    关闭使能后，前馈逐步衰减至零。
+  /* 3. 交叉耦合补偿：Ud_ff = -ωe·Lq·Iq，Uq_ff = +ωe·Ld·Id（不含反电动势 ψ 项）。
+   *    计算与滤波在 Flash 子函数 Il_DecoupleStep 内完成，关闭使能后前馈平滑衰减至零。
    */
-  if (g_il.decouple_en != 0u)
-  {
-    int16_t rpm = g_spd.speed_fb_rpm;
-    uint32_t coefficients = s_ff_k_q16_pack;
-    /* kq 在低 16 位，乘 -Iq 得 Ud_ff；kd 在高 16 位，乘 +Id 得 Uq_ff */
-    int16_t ff_d = (int16_t)Il_ClampFf(-Il_FfTerm(iq, rpm, (uint16_t)coefficients));
-    int16_t ff_q = (int16_t)Il_ClampFf( Il_FfTerm(id, rpm, (uint16_t)(coefficients >> 16)));
-
-    s_ff_ud = Il_FilterFf(s_ff_ud, ff_d);
-    s_ff_uq = Il_FilterFf(s_ff_uq, ff_q);
-  }
-  else
-  {
-    s_ff_ud = Il_FilterFf(s_ff_ud, 0);
-    s_ff_uq = Il_FilterFf(s_ff_uq, 0);
-  }
-  g_il.ud_ff = s_ff_ud;
-  g_il.uq_ff = s_ff_uq;
-  ud_q15 += (int32_t)s_ff_ud;
-  uq_q15 += (int32_t)s_ff_uq;
+  Il_DecoupleStep(id, iq, &ud_q15, &uq_q15);
 #endif
 
   /* ---- Step 4: 矢量限幅 ----

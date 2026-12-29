@@ -41,7 +41,7 @@
 - ADC：3 路注入，采样顺序 `JDR3=Udc(ADC_Channel_2)`、`JDR4=Iu(OPA1)`、`JDR5=Iv(OPA2)`；只采两相，`iw = -(iu+iv)`。
   零偏在 `BoardAdc_CaptureOffset()`（256 次采样）获取。
 - Hall 输入：HU=PF1，HV=PF0，HW=PB9（内部上拉，状态编码 `u|(v<<1)|(w<<2)`）。
-- UART：PB3，115200，非阻塞发送 CSV（`BOARD_UART_PERIOD_MS = 50`，即 20Hz）。
+- UART：正常 FOC 不使用串口（调试用 jlinkscope/SWD）。`board_uart.c/h` 仅保留 `BoardUart_Init` / `BoardUart_PutChar` / `BoardUart_PutStr` 接口，无任何调用方，链接时被完全剔除。
 - 计时统计：TIM14 @ 48MHz（`tim14_dms` 每 1ms 增量，健康值恒为 48000）。
 
 ## 4. 三层时间线（控制执行位置）
@@ -51,7 +51,7 @@
    - 早退条件：`run_req==0 || moe_on==0 || ocp_latched || soft_oc`；
    - `AppPwm_UpdateHallSample()`：`BoardHall_Poll` + 边沿时 `BoardSpd_OnHallEdge`；
    - `AppPwm_UpdateElectricalAngle()`：IF_RUN 累加 `s_ol_step_q8` / 闭环 `HallAngInterpRaw` + `hall_compensation` + `s_phase_adv_q16` + `s_cl_offset_q16`；
-   - `BoardIl_Step(iu, iv, s_angle_q16)`（board_il.c）：Clarke/Park → **物理整定的 Id/Iq 电流 PI**（`Il_PiRaw`：`P=(BOARD_CUR_KP_Q4*err)>>4`，积分器 Q8-of-Q15 累加 `BOARD_CUR_KI_STEP_Q8*err`；系数由 `MOTOR_PHASE_R_OHM/L_MH/CUR_BW_HZ` 按 `Kp=ω·L, Ki=ω·R` 折算）→（可选）解耦前馈 → `Il_LimitVoltage` 圆域限幅 → `Il_WindupBack` 回灌差额抗饱和 → 反 Park → `BoardSvm_UsOutAB` 写 TIM1 CCR。
+   - `BoardIl_Step(iu, iv, s_angle_q16)`（board_il.c）：Clarke/Park → **物理整定的 Id/Iq 电流 PI**（`Il_PiRaw`：`P=(cur_kp_q4*err)>>4`，积分器 Q8-of-Q15 累加 `cur_ki_q8*err`；运行时全局 `cur_kp_q4`/`cur_ki_q8` 默认取 `BOARD_CUR_KP_Q4`/`BOARD_CUR_KI_STEP_Q8`，由 `MOTOR_PHASE_R_OHM/L_MH/CUR_BW_HZ` 与参考母线 `MOTOR_UDC_NOM_V` 按 `Kp=ω·L, Ki=ω·R` 折算，Web 可实时改）→（可选）解耦前馈 → `Il_LimitVoltage`（RAM_FN）圆域限幅 → `Il_WindupBack` 回灌差额抗饱和 → 反 Park → `BoardSvm_UsOutAB` 写 TIM1 CCR。2026-12-29 台架验证：`MOTOR_CUR_BW_HZ=80.0f`、`MOTOR_UDC_NOM_V=24.0f`（KP_Q4=204, KI_STEP_Q8=70）在 24V 母线下消除了旧 250Hz/12V 参数导致的约 1kHz、±1.2A 自激振荡；1000/1500rpm 下解耦开启使 `id` std 降约 20%。
      （2026-12-29 起弃用旧 `BoardPi_Run` 跑电流环：旧 `>>15` 配 ADC counts 误差导致 Kp≈0.009Ω、带宽仅几 Hz，电流跟不上转速引发过流。`BOARD_PI_ID/IQ_KP/KI` 宏已删除。）
    - **ISR 里不更新 id_ref/iq_ref**（由 1ms 任务写好后只读）。
 2. **1ms 任务**：主循环检测 `ms_flag`（SysTick 置位）→ `AppStage_On1ms()`，顺序：
@@ -85,17 +85,28 @@
 
 ## 6. Hall 与测速子系统
 
-- **Hall 顺序映射**：`board_hall.c` 的 `s_step_map[7]`（默认 `{0,0,4,5,2,1,3}`），上电从 Flash `0x08006E00` / 下一页双槽记录加载学习序列（magic `0x48414C4C`）。手转学习模式宏 `MOTOR_HALL_UART_ONLY=1`（学满 3 圈存 Flash，同时禁止驱动）。
+- **Hall 顺序映射与双模式自学习**（2026-12-29 完善，全走 jlinkscope/Web SWD，无串口参与）：
+  - `s_step_map[7]`（下标霍尔状态 1..6 → step 0..5，默认 `{0,0,4,5,2,1,3}`），规范顺序编码 `packed` 的 6 个 nibble 为正向 step 0..5 对应的霍尔状态，约定 **nibble0=1**（默认正向序列 `1→5→4→6→2→3`，`packed=0x326451`）。
+  - **自学习宏集中在 `motor_param.h`「霍尔顺序自学习配置」区，按三层选择**：
+    1. **总开关 `MOTOR_HALL_LEARN_EN`**（默认 `1`）：`0`=关闭自学习（普通电机固件，上电 `run_req=1` 自动闭环自启动，自学习启动被固件拒绝报 `HALL_LEARN_ERR_MODE_OFF`）；`1`=开启自学习（上电 `run_req=0` 待命）。运行时只读镜像 `g_hall_learn_en`。
+    2. **启动方式 `MOTOR_HALL_LEARN_START_MODE`**（仅 `EN=1` 有效）：`MOTOR_HALL_LEARN_START_WEB`(1，默认)=Web 上位机调试，上电待命，在 Web 自学习界面点开始才开始并实时显示结果；`MOTOR_HALL_LEARN_START_POWERON`(2)=直接上电自学习（脱机），上电延时 `MOTOR_HALL_LEARN_AUTO_DELAY_MS`（默认 2000ms）后自动按第 3 层方式自学习一次（若此时已正常转或收到手动 `cmd` 则不触发），学完停机、顺序留 RAM 并按 `MOTOR_HALL_LEARN_AUTO_SAVE_FL` 写 Flash。运行时镜像 `g_hall_learn_web_dbg`（1=Web，0=上电自动）。
+    3. **学习方式 `MOTOR_HALL_LEARN_METHOD`**：`MOTOR_HALL_LEARN_METHOD_HAND`(1)=手抓（关桥手拨转子，默认方向宏 `MOTOR_HALL_LEARN_HAND_DIR` ±1）、`MOTOR_HALL_LEARN_METHOD_IF`(2，默认)=通电强拖（Id 定位 `MOTOR_HALL_LEARN_ALIGN_MS/ALIGN_ID` → 慢拖 `MOTOR_HALL_LEARN_RPM/PULL_IQ` → 模板闭环后连续确认 `MOTOR_HALL_LEARN_LAPS`(3) 圈，含回弹撤销/去抖/超时/硬件故障锁死停机，绝不走 OCP 自动重试）。状态机 `APP_STATE_LEARN`(4)。
+    - 派生宏 `MOTOR_HALL_LEARN_MODE`（`EN=0` 时为 0，否则等于 `METHOD`）与 `MOTOR_HALL_LEARN_WEB_DEBUG` 由上面三层自动算出，无需手改。默认写 Flash 是否连带存零偏/几何由 `MOTOR_HALL_LEARN_SAVE_COMP_FL`（默认 0 只存顺序；6 扇区自学习写 Flash 时强制 `include_comp=1`）决定。
+  - **6 扇区宽度自学习（5.2b 节 `MOTOR_HALL_SEC_LEARN_EN/RPM/REVS`，默认开，1000 rpm、12 电周期）**：闭环 FOC 测真实 16kHz 边沿宽度（不用手抓/150rpm I-f 慢拖计时，避免转速摆动误差），不再依赖宏里本机样品的静态 `ofs` 表。引擎在 `app_stage.c`（`SecLearn_*`，纯 1ms/Flash 函数，不占 RAMCODE1），边沿采集计数在 `board_spd.c`（`hall_sec_cap_*`，开采集后首间隔半途扇区丢弃以保证对齐真实扇区起点且各 step 样本数严格相等），C 内用 16 步移位减法算 Q16 比例（无运行时除法/64 位除法），按 `B[k]=round(65536*cumW/sumW)` 得 `ofs[k]`，强制 `ofs[0]=0` 且总宽严格 65536，校验每扇区宽度在 `[40°,80°]`（7282..14564 Q16）才在关中断临界区更新 `hall_step_ofs_q16/scale_q8` 并置 `hall_sector_comp_en=1`；不通过则报 `g_hall_sec_err=10`（`HALL_LEARN_ERR_SEC_GEOM`）并停机不改表。
+    - 触发：① 相序自学习成功且 `MOTOR_HALL_SEC_LEARN_EN=1` 时自动接续（`g_hall_learn_phase=7` 表示相序已成、正在扇区自学习，写 Flash 全完才转 `5`）；② 单独运行（不要求 `MOTOR_HALL_LEARN_EN=1`，用当前 RAM 相序），写 `g_hall_sec_cmd=1`（测宽+停机写 Flash，同时存 `include_comp=1` 含当前零偏/相序，flags bit1=1）或 `=2`（仅写 RAM），写 `0` 中止。Web 自学习弹窗扇区表下方有“6 扇区自学习 + 存 Flash / 仅 RAM”按钮和目标转速输入框（`hall_learn_action` 的 `action="sector_learn"`）。
+    - 结果变量：`g_hall_sec_phase`（0空闲/1稳速/2采集/3写Flash/4完成/5失败）、`g_hall_sec_err`（复用 HALL_LEARN_ERR_*，新增 10 扇区超差、11 任务忙）、`g_hall_sec_progress`、`g_hall_sec_rpm`、`g_hall_sec_ticks[6]`。所有结束路径均保持停机（`run_req=0`、`moe_on=0`）并恢复原 `spd_ref`/`spd_en`。
+    - **上电加载优先级**：Flash V2（`include_comp=1`）里的 `ofs/scale` 先过 `Hall_GeomWordsValid()`（宽 [40°,80°]、scale [100,420]、宽度总和 65536），通过且 flags bit1=1 则采用 Flash 学到的本机扇区几何；否则回退 `BoardSpd_ClearHallGeometry()` 的宏默认表（已删除 `BoardSpd_Init` 中宏表强制覆盖 Flash 的代码，防止抹掉每台电机自学习结果）。
+  - 触发变量：`g_hall_learn_cmd`（`1` 启动、`0` 运行中写入即中止、`10` 应用 `g_hall_learn_packed` 到 RAM、`11` 应用并写 Flash V2、`12` 从 Flash 重读、`13` 恢复默认到 RAM）；`g_hall_learn_sel_mode`（本次方式选择：`0` 跟随宏 `g_hall_learn_mode`，`1` 强制手抓、`2` 强制通电，Web 下拉框可现场切换不必改宏）；采集器第 1 圈模板闭环即写 `g_hall_learn_packed` 供实时预览，满圈验证后提交。状态 `g_hall_learn_phase`（0空闲/1ALIGN/2SPIN/3HAND/4SAVE/5DONE/6FAIL/7扇区宽度自学习中）、`g_hall_learn_err`、`g_hall_learn_laps`、`g_hall_learn_edges`、`g_hall_learn_auto_save`、`g_hall_learn_save_comp`。
+  - Flash 双槽：`0x08006E00`（`HALL_SLOT0`）和下一页 `0x08006F00`，按 `seq` 递增取最新；**V2 记录 19 字（76B）** 同时存 `packed` + `hall_compensation` + `hall_step_ofs_q16[6]` + `hall_step_scale_q8[6]` + `flags`（bit0 含补偿、bit1 `hall_sector_comp_en`）+ 和校验，兼容读取旧 V1（5 字）。**严禁带桥（`moe_on!=0`）写 Flash**，固件 `BoardHall_SaveFlash` 硬检查拒绝。修改 `s_step_map` 后必须调 `BoardSpd_RebuildHallMap()` 重建测速邻接表。
+  - **Keil 重新烧录提示**：Flash 槽位在最后两页，Keil Flash Download 应选 **Erase Sectors（扇区擦除）**，全片擦除会抹掉已存自学习结果。
 - **边沿滤波**：单 bit 相邻跳变立即接受（不延迟角度）；0/7 或非相邻状态连续 3 次（3 个 PWM 拍）才接受并报 `hall_seq_err_cnt`。
 - **角度插值**（`HallAngInterpRaw`）：
-  - 扇区起始角 = `step*10923 + hall_step_ofs_q16[step]`（几何补偿开启时）；
-  - 高速（扇区边沿间隔 4~64 tick，约 1250rpm 以上）用查找表 `s_hall_slope_q16[61]`（按前后两周期平均消量化误差）+ 当前扇区斜率 `hall_step_scale_q8`；
-  - 低速/首边沿：置 `s_advance_dirty`，在 1ms 任务用 `BoardQ_RecipQ20` 倒数算斜率；
-  - 插值方向 `s_interp_sign` 由 step 前进/后退实时判定（支持正反转同一套映射），插值幅值钳在 ±(10923-64) 内防止跨扇区乱跑。
+  - `hall_sector_comp_en=1`（当前默认，见下方分扇区几何补偿）：扇区起点正向取 `S3_StepToDAxis(step)`、反向取上边界 `S3_StepToDAxis(step+1)`；斜率 `s_advance_q16` 按最近 2 个已完成扇区的“真实 Q16 角度宽度之和 ÷ 实际耗时 tick 之和”（用 `BoardQ_RecipQ20` 计算，无运行时除法）得到 Q16/tick 角速度；插值幅值钳在当前扇区真实宽度 `s_cur_width_q16-32` 内（无固定 59.65° 平顶、边沿跳变 <0.4°）。边沿辅助计算在 Flash（`HallSectorWidthQ16`/`HallLegacySlopeAtEdge`/`AppPwm_UpdateLearnCalAngle` 均不占 RAMCODE1）。
+  - `hall_sector_comp_en=0`（旧算法 A/B 对照）：扇区基点 `step*10923`，高速（4~64 tick）查表 `s_hall_slope_q16`，其余走 1ms `DEG60/period` 斜率，固定钳位 ±(10923-64)。在实测扇区不等宽的本机上会产生约 ±9° 锯齿角误差与平顶卡死。
 - **Hall 零位与超前角**：
   - `hall_compensation`（默认 16857 Q16 ≈ 92.7°）= 唯一零点偏移（已合并原 -120°/-90° 坐标偏移）；
   - `hall_adv_deg10`（0.1° 单位，硬限幅 0~30°，当前默认 0）随转速在 `MOTOR_HALL_ADV_REF_RPM`(3000) 线性达到最大，8ms 低通；正反转按带符号速度自动变正负。
-- **分扇区几何自学习**（**默认已关闭**：`MOTOR_HALL_SECTOR_COMP_EN = 0`）：原逻辑在 ≥18 边沿且转速 ≥300rpm 时用 4 次 EMA 扇区持续时间算 `hall_step_ofs_q16` 和 `hall_step_scale_q8` 并永久锁存。因触发太早（切闭环瞬态角度未稳）曾学出 148°/33° 的极端扇区宽度并锁死，造成角度卡死跳变。关闭后固定每扇区 60° 插值（若日后重开需加稳态速度判据和宽度合理性校验）。
+- **分扇区几何补偿（静态宏表 + 运行时开关）**：固件内旧 `Spd_UpdateHallGeometry` 瞬态自动锁死逻辑已删除。2026-12-29 22:47 实测本机 1000rpm 稳态 6 扇区 tick（step 0..5）为 `[75,86,76,73,87,75]`（真实宽度约 57.2°~66.4°，非等宽 60°），这是关解耦后相电流仍畸变（3 次谐波约 40%）的根因。现 `MOTOR_HALL_SECTOR_COMP_EN` 默认 `(1)`，宏表 `MOTOR_HALL_STEP_OFS_Q16 = {0,-509,508,138,-649,507}`（对应默认霍尔映射；改霍尔顺序映射需重测或置 0）。`BoardSpd_ClearHallGeometry` 与 `BoardSpd_Init` 上电默认加载该宏表且不被旧 Flash V2 几何记录覆盖；运行时仍可写 `hall_sector_comp_en=0/1` 在 Web 在线做新旧算法 A/B 对比。
 - **测速**（`board_spd.c`）：
   - 6 边沿环形窗存 dt，1ms 里更新 rpm（用 `BoardQ_RecipQ20` 免除法）；
   - **低速（< detune 500rpm）只用最新 2 个边沿**，把窗口延迟从 ~150ms（@200rpm）降到 ~50ms，防速度环极限环振荡；
@@ -117,13 +128,17 @@
   - `FaultCode_t`：0 无，1 OCP_HW，2 OCP_SW，3 HALL_LOST，4 ISR_OVF，5 RETRY_LIMIT，6 OVP，7 LVP，8 STALL。`fault_flags` 为历史位图，恢复不清。
   - `stop_reason`：1 软 OC，2 OCP 重试超限，3 OVP，4 LVP，5 堵转，6 OCP 锁定，7 零速停机，8 校准模式停止。
 
-## 8. 电流环解耦前馈（当前关闭）
+## 8. 电流环解耦前馈
 
-`MOTOR_DECOUPLE_EN = 0`。开启后每 1ms 按实测 Udc 计算 `ωe·Lq`、`ωe·Ld` 的 Q16 系数（不含反电动势 ψ 项），
-ISR 里 `ud_ff = -ωe·Lq·iq`、`uq_ff = +ωe·Ld·id`，独立限 ±8192，带 1/8 速率平滑滤波，关闭使能后滤波衰减到 0。
-**Ld/Lq（当前 4.4mH）未实测标定，确认相电感前不要打开。**
+编译宏 `MOTOR_DECOUPLE_EN = 1`（`motor_param.h` 3b 节）编入解耦代码；电感统一引用 3 节唯一的 `MOTOR_PHASE_L_MH`（原 `MOTOR_LD_MH`/`MOTOR_LQ_MH` 已删除，表贴电机 Ld≈Lq 不重复维护）。
+每 1ms 按实测 Udc（`g_board.udc_raw`）计算 `ωe·Lq`、`ωe·Ld` 的 Q16 系数（**只补交叉耦合项，不含反电动势 ψ 项**），
+ISR 里 `ud_ff = -ωe·Lq·iq`、`uq_ff = +ωe·Ld·id`，独立限 ±8192，带 1/8 速率平滑滤波。
+为节省 `RAM_HOT`（`RW_IRAM2` 上限 0x700）空间，计算/滤波/累加主体放在 Flash 子函数 `Il_DecoupleStep`（`RAM_FN`），`BoardIl_Step` 内仅一行调用。
+**运行时 A/B 开关（默认关闭）**：全局 `volatile uint8_t decouple_user_en` 默认初值改为 **0**（`board_il.c` 显式写 `= 0u`，不再跟 `MOTOR_DECOUPLE_EN` 自动开启）。`App1ms_UpdateCurrentRefs` 仅在 `decouple_user_en!=0` 且 `run_req!=0`、霍尔闭环锁相（`APP_STATE_HALL_LOCK`）、`hall_valid`、`moe_on` 且无软/硬过流时把 `g_il.decouple_en` 置 1；Web「电机控制」卡片有“d/q 解耦前馈”勾选框与 `ud_ff/uq_ff` 实时显示，可随时手动开启做 A/B 无需重烧。**2026-12-29 台架结论（1000/1500rpm、24V、PI 80Hz）**：虽然平均 id 误差略小，但开启后 `iq` 波动 std 从约 0.013 涨到 0.023~0.027 A（翻倍）、`uq` 波动 std +19%、相电流二阶差分毛刺增大，用户观察相电流波形明显变差。原因：前馈乘的是含纹波的实测 `iq/id`（而非给定），且 0.5ms（约 320Hz）滤波有相位滞后，直流部分又被积分器抵消（PI 输出 `ud_pi` 均值从约 -482 被顶到约 +110 q15），交流段反而注入扰动。故默认关闭，仅保留作手动试验。电感统一取 `MOTOR_PHASE_L_MH`（当前 4.0mH；实测稳态 ud 反推约 4.0mH）。
 
-## 9. 串口 CSV 格式（`board_uart.c`）
+## 9. 串口 CSV 格式（已停用，仅留历史参考）
+
+**当前固件正常 FOC 已无任何 UART 打印/调用**，`board_uart.c` 只保留 `BoardUart_Init` / `BoardUart_PutChar` / `BoardUart_PutStr` 接口且链接后被剔除。下表为早期版本的 CSV 列定义，仅作历史参考：
 
 正常模式（`angle_mode==0`），50ms 一行，**共 28 列**（源码注释只写到 ffl，漏了最后两列）：
 
@@ -155,7 +170,7 @@ ovf, cycm, hall, edge, ocnt, t14, jps, st, sen, moe, ocp, soc, sr, ioc, ph, flt,
 
 ## 10. Watch 常用变量与默认上电行为
 
-- **上电默认**：`run_req = 1`（自启！）、`MOTOR_CONTROL_MODE = SPEED` → `spd_en = 1`、`spd_ref = 1600rpm`、
+- **上电默认**：`run_req` 初值取决于自学习总开关——只要 `MOTOR_HALL_LEARN_EN != 0` 就是 `0`（上电待命不自动闭环，避免正常启动抢在自学习前面）；当 `MOTOR_HALL_LEARN_EN == 0`（关闭自学习）时恢复 `run_req = 1` 上电自启。`MOTOR_CONTROL_MODE = SPEED` → `spd_en = 1`、`spd_ref = 1000rpm`（目标转速安全上限 `MOTOR_SPD_REF_MAX_RPM` 默认 `2000` rpm：1ms 任务硬钳位 `±上限`，手动 `iq_ref` 也硬钳到 `±BOARD_ISET_MAX_CNT`≈409 counts，超限写入自动拉回）、
   `dir_inv = 0`、`iq_ref = 120`（手动模式用）、`hall_adv_deg10 = 0`。换新电机首测建议先把 `run_req` 默认改 0。
 - 运行时可在 Watch 改：`run_req`、`spd_en`（0=手动电流模式 iq_ref，1=速度环）、`spd_ref`、`dir_inv`、`iq_ref`、`eang_ofs` 不存在（用 `hall_compensation`）、`hall_adv_deg10`。
 - 观测：`g_il.id/iq/id_ref/iq_ref/ud_q15/uq_q15`、`g_spd.speed_fb_rpm/iq_cmd_cnt`、`s_state`（或 `AppStage_GetState()`）、`g_board.hall_state/moe_on/ocp_latched/udc_raw/isr_cyc_max`、`fault_code/stop_reason/udc_fault`、`cal_zero_coarse_q16`。
@@ -188,4 +203,8 @@ ovf, cycm, hall, edge, ocnt, t14, jps, st, sen, moe, ocp, soc, sr, ioc, ph, flt,
 - 启动：`PC_Tools/jlink_scope/start_jscope.bat`（按 `PYTHON_EXE` → `C:\Python312` → `%LOCALAPPDATA%\Programs\Python\Python3xx` → `py -3` → PATH 非商店占位 `python` 顺序找能通过 `tkinter/numpy/matplotlib` 导入的解释器；报错或找不到都会 `pause` 不闪退）。新电脑（2026-12-29 起）工程在 `F:\File\YS32\Project\MD220QFN32FOC-main`，已装官方 Python 3.12.10 于 `C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe`（含 numpy/matplotlib/tkinter）。详细说明见 `PC_Tools/jlink_scope/README.md`。
 - 路径自适应：`.axf` 默认按相对脚本目录定位 `../../MDK-ARM/Objects/HallFOC_MD220.axf`（换电脑不用改）；`fromelf.exe` 查找顺序为环境变量 `FROMELF_EXE` → PATH → 常见 Keil 目录；`JLink_x64.dll` 查找顺序为环境变量 `JLINK_DLL` → `D:\Soft\J-Link` → `C:\Program Files\SEGGER\JLink*`。
 - 使用纪律：连接前**退出 LKScope、Keil Debug、官方 J-Scope**（J-Link 独占；本工程 Keil 在线 Debug 还容易卡死 MCU）。**每次重新编译或烧录后，必须点「载入符号」刷新地址**。
-- 写变量能力：界面可直接改 `spd_ref`、`run_req`（有确认框）；底层 `jlink_io.py` 支持任意变量读写（之前用它在 RAM 里临时写 `ofs=0, scale=256` 在线验证了几何自学习根因，断电即失效）。
+- 写变量能力：界面可直接改 `spd_ref`、`run_req`（有确认框）；底层 `jlink_io.py` 支持任意变量读写。
+- **Web「霍尔自学习 / 补偿」面板**（顶栏按钮打开模态窗口，后端新增 `/api/ui` 命令 `hall_learn_info` / `hall_learn_action`）：
+  - 顺序自学习：触发/中止手转或通电自学习，实时显示圈数/边沿/候选顺序箭头图，手动输入顺序（如 `1,5,4,6,2,3`）生成 `packed`，应用到 RAM 或写入 Flash（写前强制停机并等转速≤30rpm）。
+  - 角度核对：实时显示控制电角度 `dbg_angle_q16`、原始霍尔插值角 `dbg_hall_raw_q16`、补偿后霍尔角 `dbg_hall_angle_q16` 及差值曲线、`ud_q15`、CAL `cal_zero_mean_q16` 均值（ISR 环绕安全累加，`cal_zero_n` 计数）、6 扇区实测宽度表与运行时 `hall_sector_comp_en` 开关。
+  - 自动生成补偿参数：后台线程跑 `zero_coarse`（CAL 强拖粗零偏）/ `ud_fine`（闭环在线扫 `hall_compensation` 使均值 `ud_q15≈0`，可正反向平均）/ `geometry`（稳态宽度生成 `ofs/scale`）/ `full_auto`（顺序→粗零偏→精调→几何一键全流程）。任务开始快照原参数，**成功才留在 RAM，失败/取消自动回滚并停机**，所有分支 `finally` 强制 `run_req=0` 并确认 `moe_on=0`，Flash 只在用户显式勾选/点击时写入。支持导出 `MOTOR_HALL_COMPENSATION` / `s_step_map` C 代码。离线自检：`python web_server.py --selftest --port 8799`（用含 numpy 的 Python312 解释器，不占 J-Link）。

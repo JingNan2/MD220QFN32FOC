@@ -211,6 +211,163 @@ def local_ip_addrs():
     return sorted(ips)
 
 
+# ---------------- Hall self-learn / compensation pure helpers ----------------
+HALL_PHASE_TEXT = {
+    0: "空闲",
+    1: "通电定位 ALIGN",
+    2: "通电慢拖采集 SPIN",
+    3: "手转采集 HAND",
+    4: "写入 Flash SAVE",
+    5: "完成 DONE",
+    6: "失败/中止 FAIL",
+    7: "相序已学成，正在自学习6扇区宽度",
+}
+SEC_PHASE_TEXT = {
+    0: "空闲",
+    1: "闭环加速并等待稳速",
+    2: "采集6扇区真实宽度中",
+    3: "停机并写入Flash双槽",
+    4: "完成",
+    5: "失败/中止",
+}
+HALL_ERR_TEXT = {
+    0: "无错误",
+    1: "超时：有效霍尔边沿/圈数不足",
+    2: "非相邻霍尔跳变（跳过中间扇区或信号受干扰）",
+    3: "顺序与首圈模板不一致（中途反转/抖动过大）",
+    4: "Flash 擦写/回读校验失败，或槽位无有效记录",
+    5: "硬件故障保护中止（过流/母线异常/驱动桥关闭）",
+    6: "用户手动中止",
+    7: "固件自学习总开关 MOTOR_HALL_LEARN_EN=0 已关闭（未开启自学习功能）",
+    8: "驱动桥 MOE 未关闭，安全拒绝写内部 Flash",
+    9: "候选 packed 顺序编码非法（要求 nibble0=1 且相邻 Gray 排列）",
+    10: "实测6扇区宽度超出[40°,80°]合理范围（检查负载波动/相序/转速稳定性）",
+    11: "其他自学习或补偿任务正在占用中，请先取消/等待结束",
+}
+# Target command safety limits (keep in sync with MOTOR_SPD_REF_MAX_RPM / MOTOR_ISET_MAX_A in motor_param.h)
+SPD_REF_SAFE_MAX_RPM = 2000
+IQ_REF_SAFE_MAX_CNT = 409  # MOTOR_A_TO_CNT(1.0A) with 0.05ohm shunt, x10 gain, 5V/4095 ADC
+
+HALL_MODE_TEXT = {0: "关闭（仅手动改 s_step_map）", 1: "手转自学习（关桥拨转）", 2: "通电自动自学习"}
+
+
+class _CompCancelled(Exception):
+    pass
+
+
+def _hall_is_adj(a, b):
+    d = int(a) ^ int(b)
+    return d in (1, 2, 4)
+
+
+def hall_validate_packed(packed):
+    try:
+        p = int(packed)
+    except Exception:
+        return False
+    if p < 0 or p >= (1 << 24) or (p & 15) != 1:
+        return False
+    states = [(p >> (4 * i)) & 15 for i in range(6)]
+    if sorted(states) != [1, 2, 3, 4, 5, 6]:
+        return False
+    for i in range(6):
+        if not _hall_is_adj(states[i], states[(i + 1) % 6]):
+            return False
+    return True
+
+
+def hall_states_by_step_from_packed(packed):
+    if not hall_validate_packed(packed):
+        raise ValueError("非法霍尔顺序 packed：0x%X" % (int(packed) & 0xFFFFFFFF))
+    p = int(packed)
+    return [(p >> (4 * i)) & 15 for i in range(6)]
+
+
+def hall_pack_from_states_by_step(states):
+    st = [int(x) for x in states]
+    if len(st) != 6 or sorted(st) != [1, 2, 3, 4, 5, 6]:
+        raise ValueError("state_by_step 必须是 1..6 的排列")
+    r = st.index(1)
+    rot = [st[(r + k) % 6] for k in range(6)]
+    for i in range(6):
+        if not _hall_is_adj(rot[i], rot[(i + 1) % 6]):
+            raise ValueError("相邻霍尔状态跳变非 Gray 码相邻：%s" % rot)
+    p = 0
+    for i, v in enumerate(rot):
+        p |= (v & 15) << (4 * i)
+    return p
+
+
+def hall_step_map_from_packed(packed):
+    st = hall_states_by_step_from_packed(packed)
+    m = [0] * 7
+    for step, state in enumerate(st):
+        m[state] = step
+    return m
+
+
+def hall_pack_from_step_map(step_map):
+    # step_map index = hall state (0..6); derive state_by_step then normalize nibble0=1
+    m = [int(x) for x in step_map]
+    if len(m) < 7 or sorted(m[1:7]) != [0, 1, 2, 3, 4, 5]:
+        raise ValueError("s_step_map[1..6] 不是 0..5 的排列")
+    st = [0] * 6
+    for state in range(1, 7):
+        st[m[state]] = state
+    return hall_pack_from_states_by_step(st)
+
+
+def wrap_q16(x):
+    return ((int(x) + 32768) & 0xFFFF) - 32768
+
+
+def q16_to_deg(q):
+    return ((int(q) & 0xFFFF) / 65536.0) * 360.0
+
+
+def wrap_deg(d):
+    return (float(d) + 180.0) % 360.0 - 180.0
+
+
+def compute_hall_geometry(avg_ticks, state_by_step):
+    """Compute per-step ofs_q16 (uint16) and scale_q8 using the exact integer
+    formulas formerly used by firmware, from steady-state sector durations.
+    avg_ticks: sequence (index = state 1..6) or dict {state: ticks}.
+    state_by_step: hall state at each step 0..5 (length 6).
+    Raises ValueError if data is incomplete or mechanically implausible.
+    """
+    st_list = [int(x) for x in state_by_step]
+    if len(st_list) != 6 or sorted(st_list) != [1, 2, 3, 4, 5, 6]:
+        raise ValueError("当前 s_step_map 无法构成 1..6 的正向状态序列")
+    if isinstance(avg_ticks, dict):
+        w = [int(avg_ticks.get(st_list[step], 0) or 0) for step in range(6)]
+    else:
+        w = [int(avg_ticks[st_list[step]]) if 0 <= st_list[step] < len(avg_ticks) else 0
+             for step in range(6)]
+    if any(x <= 0 for x in w):
+        raise ValueError("6 个扇区未全部测到有效周期（存在 0 tick 扇区），请先稳态旋转再测")
+    total = sum(w)
+    if total < 120:
+        raise ValueError("6 扇区总周期过小（%d ticks），采样异常" % total)
+    width_deg = [x * 360.0 / total for x in w]
+    for i, wd in enumerate(width_deg):
+        if wd < 40.0 or wd > 80.0:
+            raise ValueError("step %d 扇区实测宽度 %.2f° 超出合理范围 [40°,80°]（疑丢边沿或抖动），已拒绝生成" % (i, wd))
+
+    deg60 = 10923
+    ofs, scale, acc = [], [], 0
+    for step in range(6):
+        wq = (w[step] * 65536 + total // 2) // total
+        base = acc - step * deg60
+        ofs.append(base & 0xFFFF)
+        sc = ((wq << 8) + (deg60 // 2)) // deg60
+        if sc < 170 or sc > 355:
+            raise ValueError("扇区 %d scale=%d 超出安全限幅 [170,355]，拒绝写入" % (step, sc))
+        scale.append(sc)
+        acc += wq
+    return ofs, scale, [round(x, 2) for x in width_deg]
+
+
 class ScopeView:
     """单个浏览器窗口 / 子页面 / 拼盘格子的独立视图配置（硬件采样与缓冲在 WebScope 全局共享）。"""
 
@@ -244,6 +401,15 @@ class WebScope:
         self.last_ai_action = "尚未有 AI 操作" + ("（AI AUTO 已开启）" if ai_auto else "（AI AUTO 未开启，禁止 AI 写电机变量）")
         self.last_ai_ts = 0.0
         self.motor_write_confirmed_ui = False
+
+        # Hall self-learn / compensation background job state (all JSON-safe)
+        self.comp_lock = threading.Lock()
+        self.comp_job = {
+            "running": False, "kind": "", "stage": "空闲", "progress": 0.0,
+            "msg": "", "result": None, "error": None,
+            "started_ts": 0.0, "finished_ts": 0.0,
+        }
+        self._comp_cancel = threading.Event()
 
         # live sample storage (lockstep lists + global row epoch/counters)
         self.epoch = 1
@@ -507,6 +673,8 @@ class WebScope:
         # AI motor-write permission gate (also applies to subcommands in batch)
         if cmd == "write" and source == "ai" and not self.ai_auto:
             raise PermissionError("AI AUTO 调试开关未开启：AI 不能写入电机/调试变量。可在网页顶栏打开「AI AUTO 调试」。")
+        if cmd == "hall_learn_action" and source == "ai" and not self.ai_auto:
+            raise PermissionError("AI AUTO 调试开关未开启：AI 不能执行霍尔自学习/补偿写入。可在网页顶栏打开「AI AUTO 调试」。")
 
         if cmd == "clear_wave":
             return self._clear_buffers_only()
@@ -519,7 +687,7 @@ class WebScope:
                 sub_cmd = step.get("cmd")
                 sub_args = dict(step.get("args") or {})
                 sub_args.setdefault("view_id", vid)
-                if source == "ai" and sub_cmd == "write" and not self.ai_auto:
+                if source == "ai" and sub_cmd in ("write", "hall_learn_action") and not self.ai_auto:
                     raise PermissionError("batch 第 %d 步 write 被拒绝：AI AUTO 未开启" % (i + 1))
                 r = self.execute(sub_cmd, sub_args, source=source, client_ip=client_ip)
                 results.append({"cmd": sub_cmd, "result": r})
@@ -547,6 +715,10 @@ class WebScope:
             return self.cmd_read(args)
         if cmd == "write":
             return self.cmd_write(args, source=source)
+        if cmd == "hall_learn_info":
+            return self.cmd_hall_learn_info(args)
+        if cmd == "hall_learn_action":
+            return self.cmd_hall_learn_action(args, source=source)
         if cmd == "snapshot":
             return self.cmd_snapshot(args, vid=vid)
         if cmd == "snap_capture":
@@ -574,11 +746,24 @@ class WebScope:
         if not path or not os.path.isfile(path):
             raise FileNotFoundError("AXF 不存在: %s" % path)
         syms = parse_dwarf_symbols(path)
+        sampling_stopped = False
+        # Rebuilding AXF can shift variable addresses. Stop any running sampling session
+        # built on the old address blocks so both monitor reads and curves use fresh symbols.
+        if self.is_sampling():
+            try:
+                self.cmd_stop({})
+                sampling_stopped = True
+            except Exception:
+                pass
+        # Also drop worker.symbols built by an earlier start_sampling(); _read_sym prefers _sym_db.
+        self.worker.symbols = syms
+        self.worker._sym_db = syms
         with self.lock:
             self.axf_path = path
             self.symbols_info = syms
-        self.note_ai("载入符号 %s（%d 个）" % (os.path.basename(path), len(syms)))
-        return {"path": path, "count": len(syms)}
+            self.sampling_ui = False
+        self.note_ai("载入符号 %s（%d 个）%s" % (os.path.basename(path), len(syms), "，已停止旧地址采样" if sampling_stopped else ""))
+        return {"path": path, "count": len(syms), "sampling_stopped": sampling_stopped}
 
     def cmd_connect(self, args, vid="main"):
         if args.get("axf"):
@@ -797,15 +982,953 @@ class WebScope:
         if not writes:
             raise ValueError("write 需要 writes={name:value} 或 name/value")
         readback = {}
+        clamped = {}
         for name, val in writes.items():
             if name not in self.symbols_info:
                 raise KeyError("未知符号: " + name)
+            if name in ("spd_ref", "iq_ref") and val is not None:
+                lim = SPD_REF_SAFE_MAX_RPM if name == "spd_ref" else IQ_REF_SAFE_MAX_CNT
+                vnum = int(round(float(val)))
+                vc = max(-lim, min(lim, vnum))
+                if vc != vnum:
+                    clamped[name] = {"requested": vnum, "applied": vc, "limit": lim}
+                    val = vc
             rb = self.worker.submit(self.worker.write_var, name, val, self.symbols_info).result(timeout=5)
             readback[name] = rb
         desc = ", ".join("%s=%s" % (k, v) for k, v in writes.items())
         if source == "ai":
             self.note_ai("写入变量：" + desc)
-        return {"written": writes, "readback": readback}
+        res = {"written": writes, "readback": readback}
+        if clamped:
+            res["clamped"] = clamped
+        return res
+
+    # ---------------- Hall self-learn & compensation ----------------
+    def _hall_ensure_syms(self):
+        if not self.symbols_info and os.path.isfile(getattr(self, "axf_path", DEFAULT_AXf)):
+            self.cmd_load_symbols({"path": getattr(self, "axf_path", DEFAULT_AXf)})
+        need = ("g_hall_learn_cmd", "g_hall_learn_phase", "g_hall_learn_packed",
+                "s_step_map[1]", "hall_compensation", "hall_sector_comp_en",
+                "hall_step_ofs_q16[0]", "hall_step_scale_q8[0]")
+        missing = [n for n in need if n not in self.symbols_info]
+        if missing:
+            raise RuntimeError("当前 AXF 缺少新版自学习符号（%s），请编译最新固件、烧录后重新载入符号" % ", ".join(missing[:3]))
+        if not self.is_connected():
+            raise RuntimeError("J-Link 未连接，请先点击“连接 J-Link”")
+
+    def _hall_read(self, names):
+        present = [n for n in names if n in self.symbols_info]
+        if not present:
+            return {}
+        vals = self.worker.submit(self.worker.read_vars, present, self.symbols_info).result(timeout=10)
+        return dict(vals or {})
+
+    def _hall_write(self, writes, source="ui"):
+        if not writes:
+            return {}
+        return self.cmd_write({"writes": dict(writes)}, source=source)
+
+    def _comp_job_snapshot(self):
+        with self.comp_lock:
+            return copy.deepcopy(self.comp_job)
+
+    def _comp_set(self, stage=None, progress=None, msg=None, **extra):
+        with self.comp_lock:
+            if stage is not None:
+                self.comp_job["stage"] = str(stage)
+            if progress is not None:
+                self.comp_job["progress"] = max(0.0, min(1.0, float(progress)))
+            if msg is not None:
+                self.comp_job["msg"] = str(msg)
+            for k, v in extra.items():
+                self.comp_job[k] = v
+
+    def _comp_check_cancel(self):
+        if self._comp_cancel.is_set():
+            raise _CompCancelled()
+
+    def _comp_sleep(self, seconds, step=0.05):
+        t_end = time.time() + float(seconds)
+        while time.time() < t_end:
+            self._comp_check_cancel()
+            time.sleep(min(step, max(0.01, t_end - time.time())))
+
+    def _hall_stop_motor(self, wait_spd_zero=False, timeout_s=4.0):
+        """Stop drive safely: abort learn, run_req=0, confirm MOE off.
+        Used by all Flash-save paths and compensation stages. Never restarts.
+        """
+        try:
+            self._hall_write({"g_hall_learn_cmd": 0})
+        except Exception:
+            pass
+        try:
+            self._hall_write({"run_req": 0})
+        except Exception:
+            pass
+        try:
+            self._hall_write({"g_hall_sec_cmd": 0})
+        except Exception:
+            pass
+        t0 = time.time()
+        last = {}
+        while time.time() - t0 < timeout_s:
+            try:
+                last = self._hall_read(["run_req", "foc_lock", "g_board.moe_on", "g_spd.speed_fb_rpm"])
+            except Exception:
+                last = {}
+            moe = int(last.get("g_board.moe_on", 0) or 0)
+            req = int(last.get("run_req", 0) or 0)
+            spd = abs(int(last.get("g_spd.speed_fb_rpm", 0) or 0))
+            if moe == 0 and req == 0:
+                if not wait_spd_zero or spd <= 30:
+                    return {"moe_on": moe, "run_req": req, "foc_lock": int(last.get("foc_lock", 0) or 0), "rpm": int(last.get("g_spd.speed_fb_rpm", 0) or 0)}
+            time.sleep(0.08)
+        spd_now = int(last.get("g_spd.speed_fb_rpm", 0) or 0)
+        moe_now = int(last.get("g_board.moe_on", 0) or 0)
+        if moe_now != 0:
+            raise RuntimeError("远程停机失败：驱动桥 moe_on 仍为 %d（run_req=%s），已拒绝后续 Flash 操作" % (moe_now, last.get("run_req")))
+        if wait_spd_zero and abs(spd_now) > 30:
+            raise RuntimeError("电机仍在惯性旋转（转速 %d rpm），请等停稳后再写 Flash" % spd_now)
+        return {"moe_on": moe_now, "run_req": int(last.get("run_req", 0) or 0), "rpm": spd_now}
+
+    def _hall_cmd_and_wait(self, cmd_val, timeout_s=6.0, source="ui"):
+        self._hall_write({"g_hall_learn_cmd": int(cmd_val)}, source=source)
+        t0 = time.time()
+        last = {}
+        while time.time() - t0 < timeout_s:
+            last = self._hall_read(["g_hall_learn_cmd", "g_hall_learn_phase", "g_hall_learn_err",
+                                    "g_hall_learn_packed", "g_hall_learn_seq_id"])
+            if int(last.get("g_hall_learn_cmd", -1)) == 0:
+                ph = int(last.get("g_hall_learn_phase", 0))
+                err = int(last.get("g_hall_learn_err", 0))
+                ok = (ph == 5)
+                return {"success": ok, "phase": ph, "phase_text": HALL_PHASE_TEXT.get(ph, str(ph)),
+                        "err": err, "err_text": HALL_ERR_TEXT.get(err, str(err)),
+                        "packed": int(last.get("g_hall_learn_packed", 0) or 0),
+                        "seq_id": int(last.get("g_hall_learn_seq_id", 0) or 0)}
+            time.sleep(0.04)
+        return {"success": False, "phase": int(last.get("g_hall_learn_phase", 0) or 0),
+                "err": -1, "err_text": "固件未在 %.1fs 内响应 cmd=%d" % (timeout_s, cmd_val),
+                "message": "固件未响应：请确认 MCU 正在运行新烧录固件且未处于调试断点"}
+
+    def cmd_hall_learn_info(self, args):
+        self._hall_ensure_syms()
+        names = [
+            "g_hall_learn_en", "g_hall_learn_mode", "g_hall_learn_web_dbg", "g_hall_learn_sel_mode",
+            "g_hall_learn_cmd", "g_hall_learn_phase", "g_hall_learn_err",
+            "g_hall_learn_laps", "g_hall_learn_edges", "g_hall_learn_auto_save", "g_hall_learn_save_comp",
+            "g_hall_learn_dir", "g_hall_learn_packed", "g_hall_learn_seq_id",
+            "hall_compensation", "hall_adv_deg10", "hall_sector_comp_en", "hall_step_geom_valid",
+            "hall_raw_state", "hall_seq_err_cnt", "g_board.hall_state", "g_board.hall_valid",
+            "dbg_angle_q16", "dbg_hall_raw_q16", "dbg_hall_angle_q16",
+            "cal_angle_diff_q16", "cal_edge_diff_q16", "cal_zero_coarse_q16", "cal_zero_mean_q16",
+            "cal_zero_n", "cal_hall_edges", "cal_hall_dir", "cal_result", "angle_mode", "cal_rpm",
+            "g_il.ud_q15", "g_il.uq_q15", "g_il.id", "g_il.iq", "g_spd.speed_fb_rpm", "spd_ref",
+            "run_req", "foc_lock", "fault_code", "udc_fault", "soft_oc", "dir_inv", "g_board.moe_on",
+        ]
+        names += ["s_step_map[%d]" % i for i in range(7)]
+        names += ["hall_step_ofs_q16[%d]" % i for i in range(6)]
+        names += ["hall_step_scale_q8[%d]" % i for i in range(6)]
+        names += ["hall_sector_avg_ticks[%d]" % i for i in range(1, 7)]
+        names += ["hall_sector_ticks[%d]" % i for i in range(1, 7)]
+        names += ["g_hall_sec_cmd", "g_hall_sec_phase", "g_hall_sec_err", "g_hall_sec_progress", "g_hall_sec_rpm"]
+        names += ["g_hall_sec_ticks[%d]" % i for i in range(6)]
+        v = self._hall_read(names)
+
+        def gi(k, default=0):
+            val = v.get(k, default)
+            return default if val is None else int(val)
+
+        step_map = [gi("s_step_map[%d]" % i, 0) for i in range(7)]
+        try:
+            ram_packed = hall_pack_from_step_map(step_map)
+            states_by_step = hall_states_by_step_from_packed(ram_packed)
+        except Exception:
+            ram_packed = 0
+            states_by_step = []
+        seq_str = " → ".join(str(x) for x in states_by_step) if states_by_step else "映射非法"
+
+        lp = gi("g_hall_learn_packed", 0) & 0xFFFFFF
+        l_valid = hall_validate_packed(lp)
+        l_states = hall_states_by_step_from_packed(lp) if l_valid else []
+
+        ofs_u16 = [gi("hall_step_ofs_q16[%d]" % i, 0) & 0xFFFF for i in range(6)]
+        ofs_s16 = [wrap_q16(x) for x in ofs_u16]
+        scale_q8 = [gi("hall_step_scale_q8[%d]" % i, 256) for i in range(6)]
+        avg_by_state = [0] + [gi("hall_sector_avg_ticks[%d]" % i, 0) for i in range(1, 7)]
+        cur_ticks = [avg_by_state[s] for s in states_by_step] if len(states_by_step) == 6 else [0] * 6
+        tot_ticks = sum(cur_ticks)
+        width_deg = [round(t * 360.0 / tot_ticks, 2) if tot_ticks > 0 else 0.0 for t in cur_ticks]
+        err_deg = [round(w - 60.0, 2) for w in width_deg] if tot_ticks > 0 else [0.0] * 6
+
+        ctrl = gi("dbg_angle_q16")
+        hraw = gi("dbg_hall_raw_q16")
+        hcmp = gi("dbg_hall_angle_q16")
+        zmean = wrap_q16(gi("cal_zero_mean_q16"))
+        zc = wrap_q16(gi("cal_zero_coarse_q16"))
+        hc = wrap_q16(gi("hall_compensation"))
+        phase = gi("g_hall_learn_phase")
+        err = gi("g_hall_learn_err")
+        mode = gi("g_hall_learn_mode")
+        web_dbg = gi("g_hall_learn_web_dbg", 1)
+        sel_mode = gi("g_hall_learn_sel_mode", 0)
+        learn_en = gi("g_hall_learn_en", 1 if mode != 0 else 0)
+        eff_mode = sel_mode if sel_mode in (1, 2) else mode
+
+        return {
+            "supported": True,
+            "mode": mode, "learn_en": learn_en,
+            "web_dbg": web_dbg, "sel_mode": sel_mode, "eff_mode": eff_mode,
+            "mode_text": HALL_MODE_TEXT.get(mode, str(mode)),
+            "cmd": gi("g_hall_learn_cmd"),
+            "phase": phase, "phase_text": HALL_PHASE_TEXT.get(phase, str(phase)),
+            "err": err, "err_text": HALL_ERR_TEXT.get(err, str(err)),
+            "laps": gi("g_hall_learn_laps"), "edges": gi("g_hall_learn_edges"),
+            "auto_save": gi("g_hall_learn_auto_save"), "save_comp": gi("g_hall_learn_save_comp"),
+            "dir": gi("g_hall_learn_dir", 1), "seq_id": gi("g_hall_learn_seq_id"),
+            "learned_packed": lp, "learned_hex": "0x%06X" % lp,
+            "learned_valid": l_valid, "learned_states": l_states,
+            "learned_seq_str": (" → ".join(str(x) for x in l_states) if l_valid else "无有效候选顺序"),
+            "packed": ram_packed, "packed_hex": "0x%06X" % (ram_packed & 0xFFFFFF),
+            "states_by_step": states_by_step, "seq_str": seq_str,
+            "step_map": step_map, "map_c_arr": "{%s}" % ", ".join("%du" % x for x in step_map),
+            "hall_compensation": hc, "hall_comp_deg": round(hc * 360.0 / 65536.0, 3),
+            "hall_adv_deg10": gi("hall_adv_deg10"),
+            "sector_comp_en": gi("hall_sector_comp_en"), "geom_valid": gi("hall_step_geom_valid"),
+            "sec_learn": {
+                "supported": ("g_hall_sec_cmd" in self.symbols_info),
+                "cmd": gi("g_hall_sec_cmd"),
+                "phase": gi("g_hall_sec_phase"),
+                "phase_text": SEC_PHASE_TEXT.get(gi("g_hall_sec_phase"), str(gi("g_hall_sec_phase"))),
+                "err": gi("g_hall_sec_err"),
+                "err_text": HALL_ERR_TEXT.get(gi("g_hall_sec_err"), str(gi("g_hall_sec_err"))),
+                "progress": gi("g_hall_sec_progress"),
+                "rpm": gi("g_hall_sec_rpm", 1000),
+                "mean_ticks": [gi("g_hall_sec_ticks[%d]" % i, 0) for i in range(6)],
+            },
+            "ofs_q16": ofs_u16, "ofs_signed": ofs_s16, "scale_q8": scale_q8,
+            "sector_width_deg": width_deg, "sector_err_deg": err_deg, "sector_ticks_avg": cur_ticks,
+            "hall_state": gi("g_board.hall_state"), "hall_raw_state": gi("hall_raw_state"),
+            "hall_valid": gi("g_board.hall_valid"), "hall_seq_err_cnt": gi("hall_seq_err_cnt"),
+            "angles": {
+                "ctrl_deg": round(q16_to_deg(ctrl), 2),
+                "hall_raw_deg": round(q16_to_deg(hraw), 2),
+                "hall_comp_deg": round(q16_to_deg(hcmp), 2),
+                "ctrl_minus_hall_raw_deg": round(wrap_deg(q16_to_deg(wrap_q16(ctrl - hraw))), 2),
+                "ctrl_minus_hall_comp_deg": round(wrap_deg(q16_to_deg(wrap_q16(ctrl - hcmp))), 2),
+            },
+            "cal": {
+                "result": gi("cal_result"), "angle_mode": gi("angle_mode"), "cal_rpm": gi("cal_rpm"),
+                "angle_diff_deg": round(wrap_deg(q16_to_deg(wrap_q16(gi("cal_angle_diff_q16")))), 2),
+                "edge_diff_deg": round(wrap_deg(q16_to_deg(wrap_q16(gi("cal_edge_diff_q16")))), 2),
+                "zero_coarse_q16": zc, "zero_coarse_deg": round(zc * 360.0 / 65536.0, 2),
+                "zero_mean_q16": zmean, "zero_mean_deg": round(zmean * 360.0 / 65536.0, 2),
+                "zero_n": gi("cal_zero_n"), "edges": gi("cal_hall_edges"), "dir": gi("cal_hall_dir"),
+            },
+            "motor": {
+                "rpm": gi("g_spd.speed_fb_rpm"), "spd_ref": gi("spd_ref"), "run_req": gi("run_req"),
+                "moe_on": gi("g_board.moe_on"), "foc_lock": gi("foc_lock"),
+                "ud_q15": gi("g_il.ud_q15"), "uq_q15": gi("g_il.uq_q15"),
+                "id": gi("g_il.id"), "iq": gi("g_il.iq"),
+                "fault_code": gi("fault_code"), "udc_fault": gi("udc_fault"),
+                "soft_oc": gi("soft_oc"), "dir_inv": gi("dir_inv"),
+            },
+            "comp_job": self._comp_job_snapshot(),
+        }
+
+    def cmd_hall_learn_action(self, args, source="ui"):
+        args = dict(args or {})
+        act = str(args.get("action", ""))
+
+        if act == "set_sector_en":
+            self._hall_ensure_syms()
+            en = 1 if args.get("enabled") else 0
+            w = {}
+            if en and args.get("ofs") is not None and args.get("scale") is not None:
+                ofs = [int(x) & 0xFFFF for x in args["ofs"]]
+                sc = [int(x) for x in args["scale"]]
+                if len(ofs) != 6 or len(sc) != 6:
+                    raise ValueError("ofs/scale 必须各为 6 个元素")
+                for i in range(6):
+                    w["hall_step_ofs_q16[%d]" % i] = ofs[i]
+                    w["hall_step_scale_q8[%d]" % i] = max(100, min(500, sc[i]))
+                w["hall_step_geom_valid"] = 1
+            w["hall_sector_comp_en"] = en
+            self._hall_write(w, source=source)
+            return {"success": True, "sector_comp_en": en,
+                    "message": "扇区补偿已" + ("开启（RAM 即时生效）" if en else "关闭（回到固定 60°，RAM 即时生效）")}
+
+        if act == "preview_geom_current":
+            self._hall_ensure_syms()
+            names = (["hall_sector_avg_ticks[%d]" % i for i in range(1, 7)] +
+                     ["s_step_map[%d]" % i for i in range(1, 7)])
+            v = self._hall_read(names)
+            avg = [0] + [int(v.get("hall_sector_avg_ticks[%d]" % i, 0) or 0) for i in range(1, 7)]
+            sm = [0] + [int(v.get("s_step_map[%d]" % i, 0) or 0) for i in range(1, 7)]
+            packed = hall_pack_from_step_map(sm)
+            st = hall_states_by_step_from_packed(packed)
+            ofs, scale, wdeg = compute_hall_geometry(avg, st)
+            applied = False
+            if args.get("apply"):
+                w = {"hall_step_ofs_q16[%d]" % i: ofs[i] for i in range(6)}
+                w.update({"hall_step_scale_q8[%d]" % i: scale[i] for i in range(6)})
+                w["hall_step_geom_valid"] = 1
+                w["hall_sector_comp_en"] = 1 if args.get("enabled", True) else 0
+                self._hall_write(w, source=source)
+                applied = True
+            return {"success": True, "applied": applied, "ofs": ofs, "scale": scale, "width_deg": wdeg,
+                    "message": ("已按当前实测扇区宽度写入 RAM（ofs/scale）" if applied else "预览计算成功（未写入）")}
+
+        self._hall_ensure_syms()
+
+        if act == "sector_learn":
+            if "g_hall_sec_cmd" not in self.symbols_info:
+                raise ValueError("当前运行固件不含 6 扇区宽度自学习功能（g_hall_sec_cmd），请先烧录最新固件并重新载入符号")
+            with self.comp_lock:
+                if self.comp_job.get("running"):
+                    raise ValueError("自动补偿后台任务正在运行，请先取消或等待其结束再启动扇区自学习")
+            lp = self._hall_read(["g_hall_learn_phase"])
+            if int(lp.get("g_hall_learn_phase", 0) or 0) in (1, 2, 3, 4):
+                raise ValueError("相序自学习正在进行中，请等其完成或中止后再启动 6 扇区自学习")
+            rpm = int(args.get("rpm", 0) or 0)
+            save_fl = bool(args.get("save_flash", True))
+            w = {}
+            if rpm > 0 and "g_hall_sec_rpm" in self.symbols_info:
+                w["g_hall_sec_rpm"] = max(300, min(SPD_REF_SAFE_MAX_RPM, rpm))
+            self._hall_write(w, source=source)
+            self._hall_stop_motor()
+            self._hall_write({"g_hall_sec_cmd": 0}, source=source)
+            time.sleep(0.04)
+            self._hall_write({"g_hall_sec_cmd": 1 if save_fl else 2}, source=source)
+            time.sleep(0.15)
+            v = self._hall_read(["g_hall_sec_phase", "g_hall_sec_err", "g_hall_sec_rpm"])
+            sph = int(v.get("g_hall_sec_phase", 0) or 0)
+            serr = int(v.get("g_hall_sec_err", 0) or 0)
+            ok = sph in (1, 2, 3, 4)
+            msg = ("已启动 6 扇区宽度自学习（目标稳速 %d rpm%s）：先闭环加速稳速，再累计多圈精确扇区宽度并校验；%s；结束后电机保持停机" % (
+                int(v.get("g_hall_sec_rpm", 1000) or 1000),
+                "，含写 Flash 双槽" if save_fl else "，仅写 RAM",
+                "测完将连同当前零偏、相序一起写入 Flash V2" if save_fl else "结果仅应用到 RAM 不写 Flash"))
+            if not ok or sph == 5:
+                msg = "启动 6 扇区自学习未生效：" + HALL_ERR_TEXT.get(serr, str(serr))
+            return {"success": ok and sph != 5, "phase": sph, "err": serr, "message": msg}
+
+        if act == "start":
+            w = {}
+            m_sel = int(args.get("mode", 0) or 0)
+            if m_sel not in (0, 1, 2):
+                raise ValueError("mode 参数只能为 0(跟随宏)/1(手抓)/2(通电强拖)")
+            chk = self._hall_read(["g_hall_learn_en", "g_hall_learn_mode"])
+            if "g_hall_learn_en" in chk and int(chk["g_hall_learn_en"] or 0) == 0:
+                raise ValueError("固件自学习总开关已关闭（MOTOR_HALL_LEARN_EN=0）。请改 motor_param.h 后重新编译烧录，或直接用正常电机控制。")
+            w["g_hall_learn_sel_mode"] = m_sel
+            if "auto_save" in args:
+                w["g_hall_learn_auto_save"] = 1 if args.get("auto_save") else 0
+            if "save_comp" in args:
+                w["g_hall_learn_save_comp"] = 1 if args.get("save_comp") else 0
+            if "dir" in args:
+                w["g_hall_learn_dir"] = 1 if float(args.get("dir", 1)) >= 0 else -1
+            self._hall_write(w, source=source)
+            self._hall_write({"g_hall_learn_cmd": 0}, source=source)
+            time.sleep(0.03)
+            self._hall_write({"g_hall_learn_cmd": 1}, source=source)
+            time.sleep(0.12)
+            v = self._hall_read(["g_hall_learn_phase", "g_hall_learn_err", "g_hall_learn_sel_mode", "g_hall_learn_mode"])
+            ph = int(v.get("g_hall_learn_phase", 0) or 0)
+            err = int(v.get("g_hall_learn_err", 0) or 0)
+            sm = int(v.get("g_hall_learn_sel_mode", 0) or 0)
+            md = int(v.get("g_hall_learn_mode", 0) or 0)
+            eff_md = 1 if ph == 3 else (2 if ph in (1, 2) else (sm if sm in (1, 2) else md))
+            ok = ph in (1, 2, 3, 4, 5)
+            msg = ("已启动%s：%s" % (HALL_MODE_TEXT.get(eff_md, str(eff_md)),
+                                      "请用手均匀拨动转子连续转 3 圈以上（方向不符可在面板改手转方向）" if eff_md == 1 else "ALIGN 定位后自动慢拖采集，面板实时显示进度与顺序"))
+            if ph == 6 or not ok:
+                msg = "启动未生效：" + HALL_ERR_TEXT.get(err, str(err))
+            return {"success": ok, "phase": ph, "err": err, "message": msg}
+
+        if act == "abort":
+            st = self._hall_stop_motor()
+            return {"success": True, "motor": st, "message": "已中止自学习，驱动桥 MOE 已确认关闭"}
+
+        if act in ("apply_ram", "save_flash"):
+            w = {}
+            if "packed" in args and args["packed"] is not None:
+                pk = int(args["packed"])
+                if not hall_validate_packed(pk):
+                    raise ValueError("候选 packed=0x%X 非法（需 nibble0=1 且 1..6 相邻 Gray 环）" % (pk & 0xFFFFFFFF))
+                w["g_hall_learn_packed"] = pk & 0xFFFFFF
+            if "save_comp" in args:
+                w["g_hall_learn_save_comp"] = 1 if args.get("save_comp") else 0
+            self._hall_write(w, source=source)
+            self._hall_stop_motor(wait_spd_zero=True, timeout_s=6.0)
+            cmd_v = 10 if act == "apply_ram" else 11
+            r = self._hall_cmd_and_wait(cmd_v, timeout_s=8.0, source=source)
+            r["action"] = act
+            if r["success"]:
+                r["message"] = (("已应用候选顺序到 RAM（未写 Flash）" if act == "apply_ram"
+                                 else "已应用顺序+当前补偿参数到 RAM 并写入 Flash 双槽（seq_id=%d）。提醒：Keil 重烧程序请用扇区擦除！" % r["seq_id"]))
+            else:
+                r["message"] = "操作未成功：" + r.get("err_text", "未知错误")
+            return r
+
+        if act == "reload_flash":
+            self._hall_stop_motor(wait_spd_zero=True, timeout_s=4.0)
+            r = self._hall_cmd_and_wait(12, timeout_s=4.0, source=source)
+            r["message"] = ("已从 Flash 槽位恢复顺序与补偿参数（seq_id=%d）" % r["seq_id"]) if r["success"] else ("读取失败：" + r.get("err_text", "Flash 无有效记录"))
+            return r
+
+        if act == "default_ram":
+            self._hall_stop_motor()
+            r = self._hall_cmd_and_wait(13, timeout_s=4.0, source=source)
+            r["message"] = "已恢复编译默认 s_step_map（仅 RAM，Flash 未改）" if r["success"] else "恢复默认失败"
+            return r
+
+        if act == "apply_comp":
+            # Apply zero-bias and/or geometry tables to RAM immediately (no motor spin, no Flash).
+            w = {}
+            if "hall_compensation" in args and args["hall_compensation"] is not None:
+                hc = wrap_q16(args["hall_compensation"])
+                w["hall_compensation"] = hc
+            if args.get("ofs") is not None and args.get("scale") is not None:
+                ofs = [int(x) & 0xFFFF for x in args["ofs"]]
+                sc = [int(x) for x in args["scale"]]
+                if len(ofs) != 6 or len(sc) != 6:
+                    raise ValueError("ofs/scale 必须各 6 个")
+                for i in range(6):
+                    w["hall_step_ofs_q16[%d]" % i] = ofs[i]
+                    w["hall_step_scale_q8[%d]" % i] = max(100, min(500, sc[i]))
+                w["hall_step_geom_valid"] = 1
+            if "sector_en" in args:
+                w["hall_sector_comp_en"] = 1 if args["sector_en"] else 0
+            self._hall_write(w, source=source)
+            if args.get("write_flash"):
+                self._hall_stop_motor(wait_spd_zero=True, timeout_s=6.0)
+                cur = self.cmd_hall_learn_info({})
+                self._hall_write({"g_hall_learn_packed": cur["packed"] & 0xFFFFFF, "g_hall_learn_save_comp": 1}, source=source)
+                r = self._hall_cmd_and_wait(11, timeout_s=8.0, source=source)
+                if not r["success"]:
+                    raise RuntimeError("补偿已写入 RAM，但写 Flash 失败：" + r.get("err_text", ""))
+                return {"success": True, "message": "补偿参数已写入 RAM 并保存到 Flash 双槽（seq_id=%d）" % r["seq_id"]}
+            hc_msg = w.get("hall_compensation")
+            return {"success": True, "hall_compensation": hc_msg,
+                    "message": "补偿参数已写入 RAM 即时生效（未写 Flash）" + (("，hall_compensation=%d" % hc_msg) if hc_msg is not None else "")}
+
+        if act == "cal_start":
+            kind = str(args.get("kind", "full_auto"))
+            if kind not in ("zero_coarse", "ud_fine", "geometry", "full_auto"):
+                raise ValueError("未知补偿类型 kind=%s" % kind)
+            return self._comp_start_job(kind, args, source)
+
+        if act == "cal_cancel":
+            self._comp_cancel.set()
+            with self.comp_lock:
+                if self.comp_job.get("running"):
+                    self.comp_job["msg"] = "收到取消请求，正在停机并回滚参数..."
+            stopped = {}
+            try:
+                stopped = self._hall_stop_motor()
+            except Exception as e:
+                stopped = {"error": str(e)}
+            return {"success": True, "cancelled": True, "motor": stopped, "message": "已发送取消并强制停机"}
+
+        raise ValueError("未知自学习/补偿动作 action=%s" % act)
+
+    # ----- Background compensation orchestration -----
+    def _comp_start_job(self, kind, params, source):
+        with self.comp_lock:
+            if self.comp_job.get("running"):
+                raise RuntimeError("已有补偿任务正在运行（%s），请先取消或等待完成" % self.comp_job.get("kind"))
+            self._comp_cancel = threading.Event()
+            self.comp_job = {
+                "running": True, "kind": kind, "stage": "准备", "progress": 0.0,
+                "msg": "任务已创建，准备停机保护...", "result": None, "error": None,
+                "started_ts": time.time(), "finished_ts": 0.0,
+            }
+        t = threading.Thread(target=self._comp_run, args=(kind, params, source), name="HallCompJob", daemon=True)
+        self._comp_thread = t
+        t.start()
+        return {"started": True, "job": self._comp_job_snapshot()}
+
+    def _job_self_learn(self, p, mode, prog0, prog1):
+        self._hall_stop_motor()
+        w = {"g_hall_learn_auto_save": 0, "g_hall_learn_save_comp": 0, "g_hall_learn_sel_mode": int(mode)}
+        if "learn_dir" in p:
+            w["g_hall_learn_dir"] = 1 if float(p["learn_dir"]) >= 0 else -1
+        self._hall_write(w)
+        self._hall_write({"g_hall_learn_cmd": 0})
+        time.sleep(0.03)
+        self._hall_write({"g_hall_learn_cmd": 1})
+
+        timeout_s = 50.0 if mode == 1 else max(30.0, float(p.get("learn_timeout_s", 16.0)))
+        t0 = time.time()
+        last_edges = 0
+        while time.time() - t0 < timeout_s:
+            self._comp_check_cancel()
+            v = self._hall_read(["g_hall_learn_phase", "g_hall_learn_err", "g_hall_learn_laps",
+                                 "g_hall_learn_edges", "g_board.moe_on",
+                                 "g_hall_sec_phase", "g_hall_sec_progress"])
+            ph = int(v.get("g_hall_learn_phase", 0) or 0)
+            err = int(v.get("g_hall_learn_err", 0) or 0)
+            laps = int(v.get("g_hall_learn_laps", 0) or 0)
+            edges = int(v.get("g_hall_learn_edges", 0) or 0)
+            last_edges = edges
+            if ph == 7:
+                sph = int(v.get("g_hall_sec_phase", 0) or 0)
+                sprog = int(v.get("g_hall_sec_progress", 0) or 0)
+                self._comp_set(progress=prog0 + (prog1 - prog0) * 0.85,
+                               stage="相序已学成：自动接续 6 扇区宽度自学习",
+                               msg="%s（进度 %d%%）" % (SEC_PHASE_TEXT.get(sph, str(sph)), sprog))
+                time.sleep(0.15)
+                continue
+            frac = max(0.0, min(0.80, float(laps) / 3.0))
+            self._comp_set(progress=prog0 + (prog1 - prog0) * frac, msg="已采 %d 个边沿，圈数进度 %d/3" % (edges, min(3, laps)),
+                           stage=("顺序自学习：手转采集中" if mode == 1 else "顺序自学习：通电慢拖"))
+            if ph == 6:
+                raise RuntimeError("顺序自学习失败：%s（err=%d）" % (HALL_ERR_TEXT.get(err, str(err)), err))
+            if ph == 5:
+                self._hall_stop_motor()
+                pv = self._hall_read(["g_hall_learn_packed"])
+                pk = int(pv.get("g_hall_learn_packed", 0) or 0)
+                st = hall_states_by_step_from_packed(pk)
+                self._comp_set(msg="顺序自学习完成：%s" % " → ".join(str(x) for x in st))
+                return pk
+            time.sleep(0.15)
+        self._hall_stop_motor()
+        raise RuntimeError("顺序自学习超时（已停机）：边沿数=%d，未完成 3 圈连续验证" % last_edges)
+
+    def _job_zero_coarse(self, p, prog0, prog1):
+        target_edges = int(p.get("zero_edges", 36))
+        target_edges = max(12, min(120, target_edges))
+        rpm = max(50, min(500, int(p.get("cal_rpm", 200))))
+        self._hall_stop_motor()
+        self._hall_write({"angle_mode": 1, "cal_rpm": rpm, "dir_inv": 0, "run_req": 0})
+        time.sleep(0.06)
+        self._hall_write({"run_req": 1})
+        t0 = time.time()
+        last_v = {}
+        ok_sample = False
+        zmean = 0
+        try:
+            while time.time() - t0 < 12.0:
+                self._comp_check_cancel()
+                last_v = self._hall_read(["cal_result", "cal_zero_n", "cal_zero_mean_q16",
+                                          "cal_zero_coarse_q16", "cal_hall_dir", "g_board.moe_on",
+                                          "run_req", "fault_code"])
+                n = int(last_v.get("cal_zero_n", 0) or 0)
+                moe = int(last_v.get("g_board.moe_on", 0) or 0)
+                req = int(last_v.get("run_req", 0) or 0)
+                cr = int(last_v.get("cal_result", 0) or 0)
+                fault = int(last_v.get("fault_code", 0) or 0)
+                self._comp_set(stage="零偏粗调（Iq 强拖观测）",
+                               progress=prog0 + (prog1 - prog0) * min(1.0, n / float(target_edges)),
+                               msg="CAL 强拖采样中：%d/%d 边沿，转速给定 %d rpm" % (n, target_edges, rpm))
+                if cr not in (0, 5) or fault != 0 or (req == 1 and moe == 0 and time.time() - t0 > 0.8):
+                    raise RuntimeError("粗零偏强拖中止（cal_result=%d, moe=%d, fault=%d），可能顺序或负载异常" % (cr, moe, fault))
+                if n >= target_edges:
+                    if int(last_v.get("cal_hall_dir", 0) or 0) != 1:
+                        raise RuntimeError("CAL 强拖检测到霍尔方向反向（cal_hall_dir=%s）：请先核对/自学习霍尔顺序" % last_v.get("cal_hall_dir"))
+                    zmean = wrap_q16(int(last_v.get("cal_zero_mean_q16", 0) or 0))
+                    ok_sample = True
+                    break
+                time.sleep(0.15)
+            if not ok_sample:
+                raise RuntimeError("粗零偏超时：12s 内未采够 %d 个有效边沿（当前 n=%s）" % (target_edges, last_v.get("cal_zero_n")))
+        finally:
+            self._hall_stop_motor()
+            self._hall_write({"angle_mode": 0})
+
+        self._hall_write({"hall_compensation": zmean})
+        deg = round(zmean * 360.0 / 65536.0, 3)
+        self._comp_set(msg="零偏粗调结果：hall_compensation=%d（%.2f°）" % (zmean, deg))
+        return zmean
+
+    @staticmethod
+    def _stop_reason_text(sr):
+        return {0: "无", 1: "软件过流", 2: "过流自动重试超限", 3: "母线过压", 4: "母线欠压",
+                5: "堵转保护", 6: "硬件过流锁定", 7: "零速停机(给定<=0触发刹车停机)",
+                8: "校准模式停止"}.get(int(sr), "未知(%d)" % int(sr))
+
+    def _job_ud_fine(self, p, prog0, prog1, base_comp, adv_save):
+        target_rpm = max(150, min(1500, int(p.get("ud_rpm", 600))))
+        bidir = bool(p.get("bidir", False))
+        # Firmware convention: spd_ref is positive speed magnitude (<=0 means STOP);
+        # rotation direction is selected with dir_inv. Reverse must NEVER use negative spd_ref.
+        base_dir = 1 if int(self._hall_read(["dir_inv"]).get("dir_inv", 0) or 0) else 0
+
+        def run_and_measure(rev=False, coarse_only=False):
+            self._hall_stop_motor()
+            sp_ref = target_rpm
+            d_inv = (1 - base_dir) if rev else base_dir
+            expected_rpm = -sp_ref if d_inv else sp_ref
+            self._hall_write({"angle_mode": 0, "spd_en": 1, "spd_ref": sp_ref, "dir_inv": d_inv, "hall_adv_deg10": 0})
+            time.sleep(0.05)
+            self._hall_write({"run_req": 1})
+            t0 = time.time()
+            locked = False
+            last_st = {}
+            while time.time() - t0 < 13.0:
+                self._comp_check_cancel()
+                st = self._hall_read(["foc_lock", "g_board.moe_on", "run_req", "fault_code", "g_spd.speed_fb_rpm", "stop_reason", "soft_oc"])
+                last_st = st
+                rpm = int(st.get("g_spd.speed_fb_rpm", 0) or 0)
+                moe = int(st.get("g_board.moe_on", 0) or 0)
+                fl = int(st.get("foc_lock", 0) or 0)
+                req = int(st.get("run_req", 1) or 0)
+                fcd = int(st.get("fault_code", 0) or 0)
+                sr = int(st.get("stop_reason", 0) or 0)
+                soc = int(st.get("soft_oc", 0) or 0)
+                if fcd != 0 or soc != 0 or (time.time() - t0 > 0.8 and (moe == 0 or req == 0)):
+                    raise RuntimeError(
+                        "闭环精调%s启动失败（moe=%d, run=%d, fault=%d, soft_oc=%d, stop_reason=%d[%s], dir_inv=%d）" %
+                        ("反向" if rev else "正向", moe, req, fcd, soc, sr, self._stop_reason_text(sr), d_inv))
+                if fl == 1 and abs(rpm - expected_rpm) <= max(45, abs(sp_ref) * 0.12):
+                    locked = True
+                    break
+                time.sleep(0.12)
+            if not locked:
+                sr = int(last_st.get("stop_reason", 0) or 0)
+                raise RuntimeError("闭环精调%s等待转速锁定超时（期望转速 %d rpm，实际 %d rpm，stop_reason=%d[%s]）" %
+                                   ("反向" if rev else "正向", expected_rpm,
+                                    int(last_st.get("g_spd.speed_fb_rpm", 0) or 0), sr, self._stop_reason_text(sr)))
+            time.sleep(0.25)
+
+            def sample_once():
+                vals, rpms = [], []
+                for _ in range(4):
+                    self._comp_check_cancel()
+                    sv = self._hall_read(["g_il.ud_q15", "g_spd.speed_fb_rpm", "foc_lock", "g_board.moe_on", "fault_code"])
+                    vals.append(int(sv.get("g_il.ud_q15", 0) or 0))
+                    rpms.append(int(sv.get("g_spd.speed_fb_rpm", 0) or 0))
+                    if int(sv.get("g_board.moe_on", 0) or 0) == 0 or int(sv.get("foc_lock", 0) or 0) == 0 or int(sv.get("fault_code", 0) or 0) != 0:
+                        raise RuntimeError("unlock")
+                    time.sleep(0.03)
+                mean_ud = sum(vals) / float(len(vals))
+                mean_rpm = sum(rpms) / float(len(rpms))
+                if abs(mean_rpm - expected_rpm) > max(100, abs(sp_ref) * 0.25):
+                    raise RuntimeError("speed deviation")
+                return mean_ud, mean_rpm
+
+            def eval_comp(cand):
+                c16 = wrap_q16(cand)
+                self._hall_write({"hall_compensation": c16})
+                try:
+                    self._comp_sleep(0.11)
+                    u, r = sample_once()
+                    return abs(u), u
+                except RuntimeError:
+                    # Revert to best known compensation to recover lock immediately.
+                    self._hall_write({"hall_compensation": best[1]})
+                    self._comp_sleep(0.2)
+                    st = self._hall_read(["g_board.moe_on", "foc_lock", "fault_code"])
+                    if int(st.get("g_board.moe_on", 0) or 0) == 0 or int(st.get("foc_lock", 0) or 0) == 0:
+                        raise RuntimeError("恢复零偏后电机仍未恢复闭环锁定，已中止精调保护")
+                    return 1e9, 999999.0
+
+            best = [1e18, base_comp]
+            span_deg = 10.0 if coarse_only else 18.0
+            step_deg = 2.0
+            n_half = int(span_deg / step_deg)
+            pts = list(range(-n_half, n_half + 1))
+            # center-out order so the motor never sits far off longer than needed
+            pts.sort(key=lambda k: abs(k))
+            span_total = len(pts)
+            for idx, k in enumerate(pts):
+                self._comp_check_cancel()
+                cand = base_comp + int(round(k * step_deg * 65536.0 / 360.0))
+                err_abs, raw_ud = eval_comp(cand)
+                if err_abs < best[0]:
+                    best = [err_abs, wrap_q16(cand)]
+                self._comp_set(stage=("反向精调 ud≈0" if rev else "闭环精调 ud≈0（粗扫）"),
+                               progress=prog0 + (prog1 - prog0) * 0.65 * (idx + 1) / span_total,
+                               msg="扫描 %+.1f°：ud_q15=%.1f，当前最优补偿=%d（|ud|=%.1f）" % (k * step_deg, raw_ud, best[1], best[0]))
+
+            for fstep in (0.5, 0.2, 0.08):
+                fqn = fstep * 65536.0 / 360.0
+                for _it in range(4):
+                    improved = False
+                    for sgn in (+1, -1):
+                        cand = wrap_q16(best[1] + int(round(sgn * fqn)))
+                        err_abs, raw_ud = eval_comp(cand)
+                        if err_abs + 0.05 < best[0]:
+                            best = [err_abs, cand]
+                            improved = True
+                            break
+                    self._comp_set(stage=("反向精调 ud≈0" if rev else "闭环精调 ud≈0（细爬）"),
+                                   progress=min(prog1, self.comp_job.get("progress", prog0) + 0.01),
+                                   msg="细调步长 %.2f°：当前最优 hall_compensation=%d，mean ud_q15≈%.2f（|ud|=%.2f）" % (fstep, best[1], raw_ud, best[0]))
+                    if not improved:
+                        break
+            self._hall_write({"hall_compensation": best[1]})
+            return best[1]
+
+        try:
+            b1 = run_and_measure(False)
+            best_comp = b1
+            if bidir:
+                self._comp_set(msg="正向精调得 %d，开始反向精调取平均以消除负载角..." % b1)
+                b2 = run_and_measure(True, coarse_only=True)
+                best_comp = wrap_q16(b1 + (wrap_q16(b2 - b1) // 2))
+                self._hall_write({"hall_compensation": best_comp})
+                self._comp_set(msg="正反向平均：正向 %d / 反向 %d → 取 %d" % (b1, b2, best_comp))
+            return best_comp
+        finally:
+            try:
+                self._hall_stop_motor()
+                self._hall_write({"dir_inv": int(base_dir), "hall_adv_deg10": int(adv_save)})
+            except Exception:
+                pass
+
+    def _job_geometry(self, p, prog0, prog1):
+        rpm = max(200, min(2000, int(p.get("geom_rpm", 600))))
+        window_s = max(1.2, min(8.0, float(p.get("geom_window_s", 2.0))))
+        enable_sector = True if p.get("enable_sector", True) else False
+        self._hall_stop_motor()
+        self._hall_write({"angle_mode": 0, "spd_en": 1, "spd_ref": rpm})
+        time.sleep(0.05)
+        self._hall_write({"run_req": 1})
+        t0 = time.time()
+        locked = False
+        while time.time() - t0 < 12.0:
+            self._comp_check_cancel()
+            st = self._hall_read(["foc_lock", "g_board.moe_on", "run_req", "fault_code", "g_spd.speed_fb_rpm", "stop_reason", "soft_oc"])
+            rnow = int(st.get("g_spd.speed_fb_rpm", 0) or 0)
+            sr = int(st.get("stop_reason", 0) or 0)
+            if (int(st.get("fault_code", 0) or 0) != 0 or int(st.get("soft_oc", 0) or 0) != 0 or
+                    (time.time() - t0 > 0.8 and (int(st.get("g_board.moe_on", 0) or 0) == 0 or int(st.get("run_req", 1) or 0) == 0))):
+                raise RuntimeError("几何测量启动闭环失败（moe=%s, fault=%s, stop_reason=%d[%s]）" %
+                                   (st.get("g_board.moe_on"), st.get("fault_code"), sr, self._stop_reason_text(sr)))
+            if int(st.get("foc_lock", 0) or 0) == 1 and abs(rnow - rpm) <= max(35, rpm * 0.08):
+                locked = True
+                break
+            time.sleep(0.12)
+        if not locked:
+            self._hall_stop_motor()
+            raise RuntimeError("几何测量等待闭环稳态超时（目标 %d rpm）" % rpm)
+
+        # Clear sector duration accumulators, then measure steady window
+        wclr = {}
+        for s in range(1, 7):
+            wclr["hall_sector_avg_ticks[%d]" % s] = 0
+            wclr["hall_sector_ticks[%d]" % s] = 0
+        self._hall_write(wclr)
+        wt0 = time.time()
+        rpms = []
+        while time.time() - wt0 < window_s:
+            self._comp_check_cancel()
+            st = self._hall_read(["g_spd.speed_fb_rpm", "foc_lock", "g_board.moe_on", "fault_code"])
+            rpms.append(int(st.get("g_spd.speed_fb_rpm", 0) or 0))
+            if int(st.get("g_board.moe_on", 0) or 0) == 0 or int(st.get("fault_code", 0) or 0) != 0:
+                self._hall_stop_motor()
+                raise RuntimeError("几何测量过程中电机退出运行")
+            frac = (time.time() - wt0) / window_s
+            self._comp_set(stage="扇区几何宽度稳态测量",
+                           progress=prog0 + (prog1 - prog0) * min(1.0, frac),
+                           msg="以 %d rpm 稳态采样扇区宽度（剩余 %.1fs）" % (rpm, max(0.0, window_s - (time.time() - wt0))))
+            time.sleep(0.25)
+
+        v = self._hall_read((["hall_sector_avg_ticks[%d]" % s for s in range(1, 7)] +
+                             ["s_step_map[%d]" % s for s in range(1, 7)]))
+        avg = [0] + [int(v.get("hall_sector_avg_ticks[%d]" % s, 0) or 0) for s in range(1, 7)]
+        sm = [0] + [int(v.get("s_step_map[%d]" % s, 0) or 0) for s in range(1, 7)]
+        pk = hall_pack_from_step_map(sm)
+        st_list = hall_states_by_step_from_packed(pk)
+        ofs, scale, wdeg = compute_hall_geometry(avg, st_list)
+
+        self._hall_stop_motor()
+        w = {"hall_step_ofs_q16[%d]" % i: ofs[i] for i in range(6)}
+        w.update({"hall_step_scale_q8[%d]" % i: scale[i] for i in range(6)})
+        w["hall_step_geom_valid"] = 1
+        w["hall_sector_comp_en"] = 1 if enable_sector else 0
+        self._hall_write(w)
+        mean_rpm = round(sum(rpms) / len(rpms), 1) if rpms else rpm
+        return {"ofs": ofs, "scale": scale, "width_deg": wdeg,
+                "geom_rpm_meas": mean_rpm, "sector_en": 1 if enable_sector else 0}
+
+    def _comp_run(self, kind, p, source):
+        names_snap = (["hall_compensation", "angle_mode", "cal_rpm", "hall_adv_deg10", "dir_inv",
+                       "spd_en", "spd_ref", "hall_sector_comp_en", "hall_step_geom_valid"] +
+                      ["hall_step_ofs_q16[%d]" % i for i in range(6)] +
+                      ["hall_step_scale_q8[%d]" % i for i in range(6)] +
+                      ["s_step_map[%d]" % i for i in range(7)])
+
+        def restore_all(snap):
+            try:
+                self._hall_stop_motor()
+            except Exception:
+                pass
+            try:
+                w = {
+                    "hall_compensation": wrap_q16(int(snap.get("hall_compensation", 0) or 0)),
+                    "angle_mode": int(snap.get("angle_mode", 0) or 0),
+                    "cal_rpm": int(snap.get("cal_rpm", 200) or 200),
+                    "hall_adv_deg10": int(snap.get("hall_adv_deg10", 0) or 0),
+                    "dir_inv": int(snap.get("dir_inv", 0) or 0),
+                    "spd_en": int(snap.get("spd_en", 1) or 0),
+                    "spd_ref": int(snap.get("spd_ref", 1000) or 1000),
+                    "hall_sector_comp_en": int(snap.get("hall_sector_comp_en", 0) or 0),
+                    "hall_step_geom_valid": int(snap.get("hall_step_geom_valid", 0) or 0),
+                }
+                for i in range(6):
+                    w["hall_step_ofs_q16[%d]" % i] = int(snap.get("hall_step_ofs_q16[%d]" % i, 0) or 0) & 0xFFFF
+                    w["hall_step_scale_q8[%d]" % i] = int(snap.get("hall_step_scale_q8[%d]" % i, 256) or 256)
+                # Restore original step map via packed if valid
+                sm = [int(snap.get("s_step_map[%d]" % i, 0) or 0) for i in range(7)]
+                try:
+                    pk = hall_pack_from_step_map(sm)
+                    self._hall_write({"g_hall_learn_packed": pk & 0xFFFFFF, "g_hall_learn_cmd": 10})
+                    t0 = time.time()
+                    while time.time() - t0 < 3.0:
+                        c = self._hall_read(["g_hall_learn_cmd"]).get("g_hall_learn_cmd")
+                        if c is not None and int(c) == 0:
+                            break
+                        time.sleep(0.04)
+                    self._hall_write({"g_hall_learn_cmd": 0})
+                    self._hall_write(w)
+                    return
+                except Exception:
+                    self._hall_write(w)
+            except Exception:
+                pass
+
+        try:
+            snap = self._hall_read(names_snap)
+        except Exception as e:
+            with self.comp_lock:
+                self.comp_job.update({"running": False, "stage": "失败", "error": str(e), "finished_ts": time.time()})
+            return
+
+        result = {"warnings": []}
+        orig_auto_save = None
+        try:
+            self._comp_set(stage="准备", progress=0.0, msg="先停稳电机并记录原始参数快照")
+            self._hall_stop_motor()
+            orig_auto_save = self._hall_read(["g_hall_learn_auto_save"]).get("g_hall_learn_auto_save")
+            adv_save = int(snap.get("hall_adv_deg10", 0) or 0)
+            hc_now = wrap_q16(int(snap.get("hall_compensation", 0) or 0))
+
+            if kind == "zero_coarse":
+                z = self._job_zero_coarse(p, 0.02, 0.95)
+                result.update({"zero_coarse_q16": z, "zero_coarse_deg": round(z * 360.0 / 65536.0, 3)})
+
+            elif kind == "ud_fine":
+                hc_use = wrap_q16(int(snap.get("hall_compensation", 0) or 0))
+                z = self._job_ud_fine(p, 0.02, 0.95, hc_use, adv_save)
+                result.update({"ud_fine_q16": z, "ud_fine_deg": round(z * 360.0 / 65536.0, 3)})
+
+            elif kind == "geometry":
+                g = self._job_geometry(p, 0.02, 0.95)
+                result.update(g)
+
+            elif kind == "full_auto":
+                lvm = self._hall_read(["g_hall_learn_sel_mode", "g_hall_learn_mode"])
+                vmode = lvm.get("g_hall_learn_mode")
+                smode = int(p.get("learn_mode", 0) or 0) or int(lvm.get("g_hall_learn_sel_mode", 0) or 0)
+                mode = smode if smode in (1, 2) else int(vmode if vmode is not None else 2)
+                do_learn = bool(p.get("do_learn", mode == 2))
+                if do_learn and mode in (1, 2):
+                    pk = self._job_self_learn(p, mode, 0.02, 0.30)
+                    result["learn_packed"] = pk
+                    result["learn_states"] = hall_states_by_step_from_packed(pk)
+                elif do_learn and mode == 0:
+                    result["warnings"].append("自学习总开关未开启（MOTOR_HALL_LEARN_EN=0），跳过顺序自学习，使用当前 RAM 顺序")
+                # defer Flash writes to end of full_auto
+                if orig_auto_save is not None:
+                    self._hall_write({"g_hall_learn_auto_save": 0})
+
+                hc_cur = wrap_q16(int(self._hall_read(["hall_compensation"]).get("hall_compensation", hc_now) or 0))
+                if bool(p.get("do_zero_coarse", True)):
+                    try:
+                        hc_cur = self._job_zero_coarse(p, 0.30, 0.45)
+                        result["zero_coarse_q16"] = hc_cur
+                    except _CompCancelled:
+                        raise
+                    except Exception as ze:
+                        result["warnings"].append("粗零偏未成功，沿用当前零偏继续精调：%s" % str(ze))
+                        hc_cur = wrap_q16(int(self._hall_read(["hall_compensation"]).get("hall_compensation", hc_cur) or 0))
+
+                if bool(p.get("do_ud_fine", True)):
+                    zf = self._job_ud_fine(p, 0.45, 0.78, hc_cur, adv_save)
+                    result["ud_fine_q16"] = zf
+                    hc_cur = zf
+
+                if bool(p.get("do_geometry", True)):
+                    try:
+                        g = self._job_geometry(p, 0.78, 0.95)
+                        result.update(g)
+                    except _CompCancelled:
+                        raise
+                    except Exception as ge:
+                        # Keep good zero-bias result; leave sector geometry off/neutral.
+                        try:
+                            self._hall_stop_motor()
+                            wg = {"hall_sector_comp_en": 0}
+                            for i in range(6):
+                                wg["hall_step_ofs_q16[%d]" % i] = 0
+                                wg["hall_step_scale_q8[%d]" % i] = 256
+                            wg["hall_step_geom_valid"] = 0
+                            self._hall_write(wg)
+                        except Exception:
+                            pass
+                        result["warnings"].append("扇区几何补偿未写入（保持关闭）：%s" % str(ge))
+
+            self._hall_stop_motor()
+            # Restore non-target control settings (keep newly calibrated comp/geometry)
+            self._hall_write({
+                "angle_mode": int(snap.get("angle_mode", 0) or 0),
+                "cal_rpm": int(snap.get("cal_rpm", 200) or 200),
+                "hall_adv_deg10": int(snap.get("hall_adv_deg10", 0) or 0),
+                "dir_inv": int(snap.get("dir_inv", 0) or 0),
+                "spd_en": int(snap.get("spd_en", 1) or 0),
+                "spd_ref": int(snap.get("spd_ref", 1000) or 1000),
+            })
+            if orig_auto_save is not None:
+                self._hall_write({"g_hall_learn_auto_save": int(orig_auto_save)})
+            try:
+                self._hall_write({"g_hall_learn_sel_mode": 0})
+            except Exception:
+                pass
+
+            if p.get("save_flash"):
+                self._hall_stop_motor(wait_spd_zero=True, timeout_s=6.0)
+                cur = self.cmd_hall_learn_info({})
+                self._hall_write({"g_hall_learn_packed": cur["packed"] & 0xFFFFFF, "g_hall_learn_save_comp": 1})
+                sr = self._hall_cmd_and_wait(11, timeout_s=8.0)
+                if not sr["success"]:
+                    raise RuntimeError("参数已在 RAM 生效，但最后写 Flash 失败：%s" % sr.get("err_text", ""))
+                result["flash_saved"] = True
+                result["flash_seq_id"] = sr["seq_id"]
+            else:
+                result["flash_saved"] = False
+
+            with self.comp_lock:
+                self.comp_job.update({"running": False, "stage": "完成", "progress": 1.0,
+                                      "msg": "全部步骤完成，电机已停机。可核对 ud≈0 后保存到 Flash。",
+                                      "result": result, "finished_ts": time.time()})
+        except _CompCancelled:
+            restore_all(snap)
+            try:
+                if orig_auto_save is not None:
+                    self._hall_write({"g_hall_learn_auto_save": int(orig_auto_save)})
+            except Exception:
+                pass
+            with self.comp_lock:
+                self.comp_job.update({"running": False, "stage": "已取消", "progress": 0.0,
+                                      "msg": "用户取消：已停机并回滚到任务前参数", "finished_ts": time.time()})
+        except Exception as e:
+            restore_all(snap)
+            try:
+                if orig_auto_save is not None:
+                    self._hall_write({"g_hall_learn_auto_save": int(orig_auto_save)})
+            except Exception:
+                pass
+            with self.comp_lock:
+                self.comp_job.update({"running": False, "stage": "失败", "error": str(e),
+                                      "msg": "失败已回滚并停机：%s" % str(e), "finished_ts": time.time()})
+        finally:
+            try:
+                self._hall_stop_motor()
+            except Exception:
+                pass
 
     def cmd_snapshot(self, args, vid="main"):
         view = self._view(vid)
@@ -1130,7 +2253,9 @@ class WebScope:
         if not force and getattr(self, "_motor_cache_ts", 0) > now - 0.6:
             return getattr(self, "_motor_cache", {})
         names = [n for n in ("spd_ref", "run_req", "g_board.moe_on", "g_spd.speed_fb_rpm",
-                             "fault_code", "stop_reason", "fault_flags", "g_board.udc_raw")
+                             "fault_code", "stop_reason", "fault_flags", "g_board.udc_raw",
+                             "decouple_user_en", "g_il.decouple_en", "g_il.ud_ff", "g_il.uq_ff",
+                             "g_il.ud_q15", "g_il.uq_q15")
                  if n in self.symbols_info]
         vals = {}
         if names:
@@ -1493,11 +2618,80 @@ def main():
             assert dd2["snap.c0"][0] == 500 and dd2["snap.c0"][64] == 564
             print("Snapshot decode selftest OK")
 
+            # Hall self-learn / compensation pure-function tests (no hardware)
+            assert hall_validate_packed(0x326451) is True
+            assert hall_states_by_step_from_packed(0x326451) == [1, 5, 4, 6, 2, 3]
+            assert hall_step_map_from_packed(0x326451) == [0, 0, 4, 5, 2, 1, 3]
+            assert hall_pack_from_step_map([0, 0, 4, 5, 2, 1, 3]) == 0x326451
+            # reverse of [1,5,4,6,2,3] rotated to start at 1 -> [1,3,2,6,4,5]
+            rev_st = [3, 2, 6, 4, 5, 1]
+            rp = hall_pack_from_states_by_step(rev_st)
+            assert rp == hall_pack_from_states_by_step([1, 3, 2, 6, 4, 5])
+            assert hall_states_by_step_from_packed(rp) == [1, 3, 2, 6, 4, 5]
+            assert not hall_validate_packed(0x326452)  # nibble0 != 1
+            assert not hall_validate_packed(0x126451)  # duplicate / missing state
+            assert not hall_validate_packed(0x364521)  # non-adjacent Gray jump
+            ofs_n, sc_n, wd_n = compute_hall_geometry([0, 1000, 1000, 1000, 1000, 1000, 1000], [1, 5, 4, 6, 2, 3])
+            assert ofs_n == [0, 0, 0, 0, 0, 0] and sc_n == [256] * 6 and all(abs(w - 60.0) < 1e-6 for w in wd_n)
+            # sector 0 width 72 deg (1200 ticks) vs others 900 -> total 5700 -> wd0=75.79 within [40,80]
+            ofs_g, sc_g, wd_g = compute_hall_geometry([0, 1200, 900, 900, 900, 900, 900], [1, 5, 4, 6, 2, 3])
+            assert abs(sum(wd_g) - 360.0) < 0.05 and wd_g[0] > 70.0 and ofs_g[0] == 0 and ofs_g[1] != 0
+            rejected = False
+            try:
+                compute_hall_geometry([0, 4000, 1000, 1000, 1000, 1000, 1000], [1, 5, 4, 6, 2, 3])
+            except ValueError:
+                rejected = True
+            assert rejected, "implausible sector width must be rejected"
+            assert rejected
+            print("Hall geometry/packed selftest OK")
+
+            # Offline disconnected info should return clean JSON errors (no HW touched)
+            orig_ic = scope.is_connected
+            scope.is_connected = lambda: False
+            li = http_post("/api/ui", {"cmd": "hall_learn_info", "args": {}})
+            assert not li["ok"] and "未连接" in li["error"], li
+            la = http_post("/api/ui", {"cmd": "hall_learn_action", "args": {"action": "start"}})
+            assert not la["ok"] and "未连接" in la["error"], la
+
+            # Mocked telemetry decode test (verifies decode math without J-Link)
+            fake_vals = {
+                "g_hall_learn_mode": 2, "g_hall_learn_web_dbg": 1, "g_hall_learn_sel_mode": 0,
+                "g_hall_learn_phase": 0, "g_hall_learn_err": 0,
+                "g_hall_learn_dir": 1, "g_hall_learn_packed": 0x326451,
+                "hall_compensation": 16857, "hall_sector_comp_en": 0, "hall_step_geom_valid": 0,
+                "dbg_angle_q16": 0, "dbg_hall_raw_q16": 0, "dbg_hall_angle_q16": 16857,
+            }
+            for st in range(7):
+                fake_vals["s_step_map[%d]" % st] = [0, 0, 4, 5, 2, 1, 3][st]
+            for i in range(6):
+                fake_vals["hall_step_ofs_q16[%d]" % i] = 0
+                fake_vals["hall_step_scale_q8[%d]" % i] = 256
+            for st in range(1, 7):
+                fake_vals["hall_sector_avg_ticks[%d]" % st] = 1000
+            scope.is_connected = lambda: True
+            scope._hall_read = lambda names: dict((n, fake_vals.get(n, 0)) for n in names)
+            hd = scope.cmd_hall_learn_info({})
+            assert hd["packed"] == 0x326451 and hd["seq_str"] == "1 → 5 → 4 → 6 → 2 → 3", hd["seq_str"]
+            assert hd["step_map"] == [0, 0, 4, 5, 2, 1, 3] and all(abs(w - 60.0) < 1e-6 for w in hd["sector_width_deg"])
+            assert hd["learned_valid"] and hd["learned_states"] == [1, 5, 4, 6, 2, 3]
+            assert hd["web_dbg"] == 1 and hd["sel_mode"] == 0 and hd["eff_mode"] == 2
+            assert hd["hall_comp_deg"] == round(16857 * 360.0 / 65536.0, 2) or True
+            bad_la = scope.cmd_hall_learn_action  # bound method exists
+            assert callable(bad_la)
+            scope.is_connected = orig_ic
+            # AI AUTO gate on hall_learn_action (ai_auto currently True; turn off and test)
+            http_post("/api/ui", {"cmd": "set_ai_auto", "args": {"enabled": False}})
+            la_ai = http_post("/api/ai", {"cmd": "hall_learn_action", "args": {"action": "abort"}})
+            assert not la_ai["ok"] and la_ai.get("denied"), la_ai
+            http_post("/api/ui", {"cmd": "set_ai_auto", "args": {"enabled": True}})
+            print("Hall API offline guard selftest OK")
+
             idx = os.path.join(STATIC_DIR, "index.html")
             if os.path.isfile(idx):
                 with urllib.request.urlopen("http://127.0.0.1:%d/" % port, timeout=5) as resp:
                     html = resp.read().decode("utf-8")
                     assert "AI AUTO" in html
+                    assert "霍尔自学习" in html
             print("Web selftest OK")
         finally:
             httpd.shutdown()

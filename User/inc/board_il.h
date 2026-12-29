@@ -28,6 +28,11 @@ typedef struct
 } BoardIl_t;
 
 extern BoardIl_t g_il;
+/* Runtime A/B switch for decoupling feedforward (1=allow in Hall lock, 0=off). */
+extern volatile uint8_t decouple_user_en;
+/* Runtime current-loop PI gains: P = (cur_kp_q4*err)>>4, acc_q8 += cur_ki_q8*err. */
+extern volatile int32_t cur_kp_q4;
+extern volatile int32_t cur_ki_q8;
 
 void BoardIl_Init(void);
 void BoardIl_Reset(void);

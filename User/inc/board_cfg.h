@@ -108,8 +108,8 @@
 #define BOARD_DECOUPLE_K_NUM(l_mh) \
   ((uint32_t)(65536.0f * 32768.0f * 0.104719755f * MOTOR_POLE_PAIRS * \
               ((l_mh) * 0.001f) * 1.732050808f * MOTOR_CNT_PER_V / MOTOR_CNT_PER_A))
-#define BOARD_DECOUPLE_KQ_NUM     BOARD_DECOUPLE_K_NUM(MOTOR_LQ_MH)
-#define BOARD_DECOUPLE_KD_NUM     BOARD_DECOUPLE_K_NUM(MOTOR_LD_MH)
+#define BOARD_DECOUPLE_KQ_NUM     BOARD_DECOUPLE_K_NUM(MOTOR_PHASE_L_MH)
+#define BOARD_DECOUPLE_KD_NUM     BOARD_DECOUPLE_K_NUM(MOTOR_PHASE_L_MH)
 /* 前馈单独限幅：远小于 PI 的 ±26214，避免异常 rpm/电流把电压顶飞 */
 #define BOARD_DECOUPLE_LIMIT      ((int32_t)8192)
 /* 相电流指令幅值限制（A -> ADC counts） */
@@ -160,6 +160,7 @@
 #define BOARD_SPD_DETUNE_RPM      ((int16_t)MOTOR_SPD_DETUNE_RPM)
 #define BOARD_SPD_DETUNE_DIV      MOTOR_SPD_DETUNE_DIV
 #define BOARD_SPD_REF_DEFAULT     ((int16_t)MOTOR_SPD_REF_RPM)
+#define BOARD_SPD_REF_MAX_RPM     ((int16_t)MOTOR_SPD_REF_MAX_RPM)   /* 目标转速安全上限 */
 #define BOARD_SPD_REF_SLEW        ((int16_t)MOTOR_SPD_REF_SLEW)
 #define BOARD_SPD_STOP_SLEW       ((int16_t)MOTOR_SPD_STOP_SLEW)
 #define BOARD_SPD_IQ_MAX          BOARD_ISET_MAX_CNT   /* 驱动方向上限 = 相电流上限 */
@@ -233,16 +234,8 @@
 #endif
 #define BOARD_COMP_OCP_INP        (COMP2_InputPlus_PA1)
 
-/* UART debug printing removed for normal FOC (use jlinkscope). UART1 macros below
-   are only used by the optional MOTOR_HALL_UART_ONLY hand-turn learn mode. */
-#define BOARD_UART_BAUD           (115200u)
 #define BOARD_ISR_CYC_LIMIT \
   ((uint32_t)(BOARD_SYSCLK_HZ / ((uint32_t)BOARD_PWM_FREQ_KHZ * 1000u)))
-#define BOARD_UART_GPIO           (GPIOB)
-#define BOARD_UART_RCC            (RCC_AHB2Periph_GPIOB)
-#define BOARD_UART_PIN            (GPIO_Pin_3)
-#define BOARD_UART_PINSRC         (GPIO_PinSource3)
-#define BOARD_UART_AF             (GPIO_AF_2)
 
 #define BOARD_HALL_ENABLE         (1)
 

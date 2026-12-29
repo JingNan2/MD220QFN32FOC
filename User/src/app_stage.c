@@ -22,7 +22,14 @@
 #include "ys32md220.h"
 
 /* Watch */
+/* Power-on run_req: keep motor idle while Hall self-learn feature is enabled
+   (Web debug waits for UI start; normal mode waits AUTO_DELAY then auto-learns).
+   Restore original power-on closed-loop autostart only when self-learn is OFF. */
+#if ((MOTOR_HALL_LEARN_WEB_DEBUG != 0) || (MOTOR_HALL_LEARN_MODE != 0))
+volatile uint8_t  run_req = 0u;
+#else
 volatile uint8_t  run_req = 1u;
+#endif
 volatile uint8_t  stop_reason = 0u; /* 1=soft OC, 2=OCP retry, 3=OVP, 4=LVP, 5=stall, 6=OCP latched, 7=zero speed */
 volatile int16_t  stop_ioc = 0;   /* max |phase current| at soft-OC trip */
 volatile uint8_t  stop_iph = 0u;  /* 0=U, 1=V, 2=W */
@@ -63,6 +70,9 @@ volatile int8_t   cal_hall_dir = 0;
 volatile uint16_t cal_hall_edges = 0u;
 volatile int16_t  cal_iq_ref = 0;
 volatile uint8_t  cal_dir_mismatch = 0u;
+volatile int16_t  cal_zero_mean_q16 = 0;    /* wrap-safe mean of cal_zero_coarse_q16 */
+volatile uint16_t cal_zero_n = 0u;          /* samples accumulated into cal_zero_mean_q16 */
+volatile uint8_t  cal_zero_reset_req = 0u;  /* write 1 to clear zero-bias stats */
 
 /* Normal-mode angle observability (updated every PWM tick). */
 volatile uint16_t dbg_angle_q16 = 0u;
@@ -82,7 +92,8 @@ typedef enum
   APP_STATE_IDLE = 0,
   APP_STATE_IF_RUN,
   APP_STATE_HALL_LOCK,
-  APP_STATE_CAL          /* open-loop simulated angle Iq drag, Hall observe only */
+  APP_STATE_CAL,         /* open-loop simulated angle Iq drag, Hall observe only */
+  APP_STATE_LEARN        /* powered self-learn: open-loop drag, collect Hall seq */
 } AppState_t;
 
 static AppState_t s_state = APP_STATE_IDLE;
@@ -109,6 +120,8 @@ static uint16_t s_hall_base_q16 = 0u;
 static uint32_t s_hall_edge_tick = 0u;
 static uint32_t s_edge_period_ticks = 320u;
 static uint16_t s_prev_period_ticks = 0u;
+static uint16_t s_prev_width_q16 = 0u;
+static uint16_t s_cur_width_q16 = 10923u; /* = DEG60_Q16 (macro defined below) */
 static uint16_t s_advance_q16 = 0u;
 static int16_t s_advance_acc_q16 = 0;
 static int8_t  s_interp_sign = 1;
@@ -164,6 +177,19 @@ static uint8_t  s_cal_mismatch_cnt = 0u;
 static uint8_t  s_cal_edge_flag = 0u;
 static volatile uint8_t s_cal_stop_req = 0u;
 static volatile uint8_t s_cal_stop_code = 0u;
+static int32_t  s_cal_z_sum = 0;
+static int16_t  s_cal_z_ref = 0;
+static uint8_t  s_cal_z_have_ref = 0u;
+/* Hall self-learn supervision state. */
+#define LEARN_SUB_ALIGN  (1u)
+#define LEARN_SUB_SPIN   (2u)
+static uint16_t s_learn_sub_ms = 0u;
+static uint32_t s_learn_total_ms = 0u;
+#if (MOTOR_HALL_LEARN_WEB_DEBUG == 0)
+static uint8_t s_learn_auto_done = 0u;
+static uint32_t s_learn_boot_ms = 0u;
+#endif
+static uint8_t  s_learn_sub = 0u;
 
 #define HALL_SLOPE_MIN_TICKS (4u)
 #define HALL_SLOPE_MAX_TICKS (64u)
@@ -226,7 +252,7 @@ RAM_FN static uint8_t S3_HallToStep(uint8_t hall_state)
 
 /* Edge/interp helper: only runs on a Hall edge, so Flash execution is fine
    (frees RAMCODE1 for the per-tick current loop). */
-RAM_HOT static uint16_t S3_StepToDAxis(uint8_t step)
+static uint16_t S3_StepToDAxis(uint8_t step)
 {
   uint16_t base;
 
@@ -235,10 +261,10 @@ RAM_HOT static uint16_t S3_StepToDAxis(uint8_t step)
     step = (uint8_t)(step - 6u);
   }
   base = (uint16_t)((uint16_t)step * DEG60_Q16);
-#if (BOARD_HALL_SECTOR_COMP_EN != 0)
-  /* Learned Hall placement: shift the sector start to its real angle. */
-  base = (uint16_t)(base + hall_step_ofs_q16[step]);
-#endif
+  if (hall_sector_comp_en != 0u)
+  {
+    base = (uint16_t)(base + hall_step_ofs_q16[step]);
+  }
   return base;
 }
 
@@ -266,6 +292,47 @@ static void S3_StopSafe(void)
   BoardPwm_BreakEnable();
 }
 //Hall 角度插值斜率 计算
+/* Physical width (Q16 angle counts) of sector `step` = base(step+1) - base(step)
+   in mod-65536 arithmetic; equals true angular span regardless of hall_compensation.
+   Edge-only helper: runs in Flash to save scarce RAMCODE1 space. */
+static uint16_t HallSectorWidthQ16(uint8_t step)
+{
+  uint8_t next = (uint8_t)(step + 1u);
+  if (next >= 6u)
+  {
+    next = 0u;
+  }
+  return (uint16_t)(S3_StepToDAxis(next) - S3_StepToDAxis(step));
+}
+
+/* Legacy fixed-60deg slope update on a Hall edge (runs in Flash, edge-only). */
+static uint8_t HallLegacySlopeAtEdge(uint32_t period_ticks)
+{
+  if ((period_ticks >= 4u) && (period_ticks < 8000u))
+  {
+    if ((period_ticks >= HALL_SLOPE_MIN_TICKS) &&
+        (period_ticks <= HALL_SLOPE_MAX_TICKS))
+    {
+      uint32_t period_avg = period_ticks;
+      if ((s_prev_period_ticks >= HALL_SLOPE_MIN_TICKS) &&
+          (s_prev_period_ticks <= HALL_SLOPE_MAX_TICKS))
+      {
+        period_avg = ((uint32_t)s_prev_period_ticks + period_ticks) >> 1;
+      }
+      s_prev_period_ticks = (uint16_t)period_ticks;
+      s_advance_q16 = s_hall_slope_q16[
+          (uint16_t)(period_avg - HALL_SLOPE_MIN_TICKS)];
+      return 1u;
+    }
+    s_prev_period_ticks = 0u;
+  }
+  else
+  {
+    s_prev_period_ticks = 0u;
+  }
+  return 0u;
+}
+
 /* Raw D-axis Hall angle: no hall_compensation, no speed-dependent advance.
    Caller adds hall_compensation + phase advance for closed-loop control, or uses the
    raw value directly for calibration observation. */
@@ -273,71 +340,31 @@ RAM_HOT static uint16_t HallAngInterpRaw(uint8_t step)
 {
   uint16_t base;
   uint32_t now;
+  uint32_t period_ticks = 0u;
   uint8_t slope_ready;
 
   now = g_board.jeoseq_count;
   if (step != s_step_last)
   {
-    base = S3_StepToDAxis(step);
-    slope_ready = 0u;
-    if (s_step_last != 0xFFu)
-    {
-      uint32_t period_ticks = now - s_hall_edge_tick;
-      /* 4-tick floor matches BoardSpd_OnHallEdge. The old 48-tick floor
-         froze the step above ~1667 rpm at 16 kHz: at 3000 rpm the true
-         period is ~27 ticks, so the angle covered only ~34 deg of the
-         60 deg sector and jumped the rest at every Hall edge. */
-      if ((period_ticks >= 4u) && (period_ticks < 8000u))
-      {
-        s_edge_period_ticks = period_ticks;
-        if ((period_ticks >= HALL_SLOPE_MIN_TICKS) &&
-            (period_ticks <= HALL_SLOPE_MAX_TICKS))
-        {
-          uint32_t period_avg = period_ticks;
+    uint8_t next = (uint8_t)(step + 1u);
+    uint8_t prev = (uint8_t)(s_step_last + 5u);
 
-          /* 2-period average cuts the +-1 tick Hall quantization without
-             adding the old 1 ms slope-update lag. */
-          if ((s_prev_period_ticks >= HALL_SLOPE_MIN_TICKS) &&
-              (s_prev_period_ticks <= HALL_SLOPE_MAX_TICKS))
-          {
-            period_avg = ((uint32_t)s_prev_period_ticks + period_ticks) >> 1;
-          }
-          s_prev_period_ticks = (uint16_t)period_ticks;
-          s_advance_q16 = s_hall_slope_q16[
-              (uint16_t)(period_avg - HALL_SLOPE_MIN_TICKS)];
-#if (BOARD_HALL_SECTOR_COMP_EN != 0)
-          /* Sweep the real sector width instead of a fixed 60 deg. */
-          s_advance_q16 = (uint16_t)(((uint32_t)s_advance_q16 *
-                                      hall_step_scale_q8[step]) >> 8);
-#endif
-          slope_ready = 1u;
-        }
-        else
-        {
-          s_prev_period_ticks = 0u;
-        }
-      }
-      else
-      {
-        s_prev_period_ticks = 0u;
-      }
+    if (next >= 6u)
+    {
+      next = 0u;
     }
-    /* High speed: the table slope is valid for this sector immediately.
-       Low speed / first edge: defer to the 1 ms Q20 reciprocal. */
+    if (prev >= 6u)
+    {
+      prev = (uint8_t)(prev - 6u);
+    }
     /* Hall sector angle is direction-independent; interpolate in the
        direction the rotor is actually turning (step +1 = forward). */
     if (s_step_last != 0xFFu)
     {
-      uint8_t next = (uint8_t)(s_step_last + 1u);
-      uint8_t prev = (uint8_t)(s_step_last + 5u);
-
-      if (next >= 6u)
+      period_ticks = now - s_hall_edge_tick;
+      if (period_ticks >= 4u && period_ticks < 8000u)
       {
-        next = (uint8_t)(next - 6u);
-      }
-      if (prev >= 6u)
-      {
-        prev = (uint8_t)(prev - 6u);
+        s_edge_period_ticks = period_ticks;
       }
       if (step == next)
       {
@@ -352,12 +379,83 @@ RAM_HOT static uint16_t HallAngInterpRaw(uint8_t step)
     {
       s_interp_sign = (dir_inv != 0u) ? -1 : 1;
     }
+
+    base = S3_StepToDAxis(step);
+    slope_ready = 0u;
+    if (hall_sector_comp_en != 0u)
+    {
+      /* Non-uniform sector geometry: start from true sector boundary (for reverse,
+         enter at upper boundary base(step+1)), advance at the angular rate estimated
+         from recent sectors' true angle span / elapsed ticks, clamp to true width. */
+      s_cur_width_q16 = HallSectorWidthQ16(step);
+      if ((s_step_last != 0xFFu) && (period_ticks >= 4u) && (period_ticks < 8000u))
+      {
+        uint32_t w_old = (uint32_t)HallSectorWidthQ16(s_step_last);
+        uint32_t t_sum = period_ticks;
+        uint32_t w_sum = w_old;
+
+        if ((s_prev_period_ticks >= 4u) && (s_prev_period_ticks < 8000u) &&
+            (s_prev_width_q16 != 0u))
+        {
+          t_sum += (uint32_t)s_prev_period_ticks;
+          w_sum += (uint32_t)s_prev_width_q16;
+        }
+        s_prev_period_ticks = (uint16_t)period_ticks;
+        s_prev_width_q16 = (uint16_t)w_old;
+        if (t_sum < 8u)
+        {
+          t_sum = 8u;
+        }
+        s_advance_q16 = (uint16_t)(((uint32_t)w_sum *
+                                    BoardQ_RecipQ20((uint16_t)t_sum)) >> 20);
+        slope_ready = 1u;
+      }
+      else
+      {
+        s_prev_period_ticks = 0u;
+        s_prev_width_q16 = 0u;
+      }
+      s_hall_base_q16 = (s_interp_sign < 0) ? S3_StepToDAxis(next) : base;
+    }
+    else
+    {
+      /* Legacy fixed 60 deg per sector interpolation (A/B reference). */
+      if (s_step_last != 0xFFu)
+      {
+        slope_ready = HallLegacySlopeAtEdge(period_ticks);
+      }
+      s_hall_base_q16 = base;
+    }
     s_advance_dirty = (slope_ready != 0u) ? 0u : 1u;
     s_advance_acc_q16 = 0;
     s_step_last = step;
-    s_hall_base_q16 = base;
     s_hall_edge_tick = now;
-    return base;
+    return (uint16_t)s_hall_base_q16;
+  }
+
+  if (hall_sector_comp_en != 0u)
+  {
+    int32_t acc = (int32_t)s_advance_acc_q16 +
+                  (int32_t)((int32_t)s_interp_sign * (int32_t)s_advance_q16);
+    int32_t lim = (int32_t)s_cur_width_q16 - 32;
+    if (lim < 64)
+    {
+      lim = 64;
+    }
+    if (lim > 30000)
+    {
+      lim = 30000;
+    }
+    if (acc > lim)
+    {
+      acc = lim;
+    }
+    else if (acc < -lim)
+    {
+      acc = -lim;
+    }
+    s_advance_acc_q16 = (int16_t)acc;
+    return (uint16_t)((int32_t)s_hall_base_q16 + acc);
   }
 
   s_advance_acc_q16 = (int16_t)(s_advance_acc_q16 +
@@ -821,6 +919,34 @@ static void App1ms_UpdateOl(void)
   {
     s_cal_step_q8 = Ol_RpmToStepQ8(Cal_RpmValue());
   }
+  else if (s_state == APP_STATE_LEARN)
+  {
+    if (s_learn_sub == LEARN_SUB_SPIN)
+    {
+      uint32_t ramp_ms = (uint32_t)MOTOR_HALL_LEARN_RAMP_MS;
+      uint32_t ms = s_learn_sub_ms;
+      uint32_t rpm_now;
+      uint64_t num;
+      int32_t target_rpm = (int32_t)MOTOR_HALL_LEARN_RPM;
+
+      if (target_rpm < 20) target_rpm = 20;
+      if (target_rpm > 600) target_rpm = 600;
+      if (ramp_ms < 1u) ramp_ms = 1u;
+      if (ms > ramp_ms) ms = ramp_ms;
+      rpm_now = ((uint32_t)target_rpm * ms) / ramp_ms;
+      /* Learned positive order is defined by positive angle rotation, so
+         never flip the sign with dir_inv here. */
+      num = (uint64_t)rpm_now * (uint64_t)(uint32_t)BOARD_POLE_PAIRS *
+            65536ull * 256ull;
+      s_ol_step_q8 = (int32_t)(num / (60ull *
+                       (uint64_t)(uint32_t)BOARD_PWM_FREQ_KHZ * 1000ull));
+    }
+    else
+    {
+      s_ol_step_q8 = 0;
+      s_ol_phase_acc = 0;
+    }
+  }
   else
   {
     s_ol_step_q8 = 0;
@@ -842,6 +968,20 @@ static void App1ms_CalUpdate(void)
 {
   uint32_t timeout_ticks;
 
+  if (cal_zero_reset_req != 0u)
+  {
+    cal_zero_reset_req = 0u;
+    cal_zero_n = 0u;
+    cal_zero_mean_q16 = 0;
+    s_cal_z_sum = 0;
+    s_cal_z_ref = 0;
+    s_cal_z_have_ref = 0u;
+  }
+  if ((s_state == APP_STATE_CAL) && (cal_zero_n > 0u))
+  {
+    cal_zero_mean_q16 = (int16_t)(s_cal_z_ref +
+                                  (int16_t)(s_cal_z_sum / (int32_t)cal_zero_n));
+  }
   if (s_state != APP_STATE_CAL)
   {
     return;
@@ -1114,7 +1254,8 @@ static void App1ms_UpdateCurrentRefs(void)
 
 #if (BOARD_DECOUPLE_EN != 0)
   BoardIl_UpdateDecoupling(g_board.udc_raw);
-  g_il.decouple_en = ((run_req != 0u) &&
+  g_il.decouple_en = ((decouple_user_en != 0u) &&
+                      (run_req != 0u) &&
                       (s_state == APP_STATE_HALL_LOCK) &&
                       (g_board.hall_valid != 0u) &&
                       (g_board.moe_on != 0u) &&
@@ -1148,6 +1289,41 @@ static void App1ms_UpdateCurrentRefs(void)
     g_il.id_ref = 0;
     g_il.iq_ref = 0;
     s_stop_ramp_active = 0u;
+    return;
+  }
+
+  if (s_state == APP_STATE_LEARN)
+  {
+    int32_t a_id = (int32_t)MOTOR_HALL_LEARN_ALIGN_ID;
+    int32_t p_cur = (int32_t)MOTOR_HALL_LEARN_PULL_IQ;
+    int32_t max_cnt = (int32_t)BOARD_ISET_MAX_CNT;
+    int32_t id_out = 0, iq_out = 0;
+    uint32_t ramp_ms;
+
+    if (a_id < 0) a_id = -a_id;
+    if (p_cur < 0) p_cur = -p_cur;
+    ramp_ms = (uint32_t)MOTOR_HALL_LEARN_ALIGN_MS / 3u;
+    if (ramp_ms < 10u) ramp_ms = 10u;
+
+    if (s_learn_sub == LEARN_SUB_ALIGN)
+    {
+      if ((uint32_t)s_learn_sub_ms < ramp_ms)
+        id_out = (a_id * (int32_t)s_learn_sub_ms) / (int32_t)ramp_ms;
+      else
+        id_out = a_id;
+    }
+    else
+    {
+#if (BOARD_IF_USE_ID != 0)
+      id_out = p_cur;
+#else
+      iq_out = p_cur;
+#endif
+    }
+    if (id_out > max_cnt) id_out = max_cnt;
+    if (iq_out > max_cnt) iq_out = max_cnt;
+    g_il.id_ref = (int16_t)id_out;
+    g_il.iq_ref = (int16_t)iq_out;
     return;
   }
 
@@ -1248,6 +1424,12 @@ static void AppStage_Start(void)
     s_cal_step_last = 0xFFu;
     s_cal_mismatch_cnt = 0u;
     s_cal_edge_flag = 0u;
+    cal_zero_mean_q16 = 0;
+    cal_zero_n = 0u;
+    cal_zero_reset_req = 0u;
+    s_cal_z_sum = 0;
+    s_cal_z_ref = 0;
+    s_cal_z_have_ref = 0u;
     s_cal_stop_req = 0u;
     s_cal_stop_code = 0u;
     s_hall_raw_q16 = 0u;
@@ -1302,15 +1484,22 @@ static void App1ms_UpdateAdvance(void)
     {
       period_ticks = 4u;
     }
-    /* DEG60_Q16 / period, replaced by Q20 reciprocal (no runtime divide) */
-    advance_q16 = (uint16_t)(((uint32_t)DEG60_Q16 *
-                              BoardQ_RecipQ20((uint16_t)period_ticks)) >> 20);
-#if (BOARD_HALL_SECTOR_COMP_EN != 0)
-    /* Low speed: scale by the learned width. The step cannot change inside
-       this 1 ms window because a new edge immediately sets the table slope. */
-    advance_q16 = (uint16_t)(((uint32_t)advance_q16 *
-                              hall_step_scale_q8[s_step]) >> 8);
-#endif
+    if (hall_sector_comp_en != 0u)
+    {
+      /* Fallback angular rate = current sector true width / measured ticks. */
+      if (period_ticks > 65000u)
+      {
+        period_ticks = 65000u;
+      }
+      advance_q16 = (uint16_t)(((uint32_t)s_cur_width_q16 *
+                                BoardQ_RecipQ20((uint16_t)period_ticks)) >> 20);
+    }
+    else
+    {
+      /* DEG60_Q16 / period, replaced by Q20 reciprocal (no runtime divide) */
+      advance_q16 = (uint16_t)(((uint32_t)DEG60_Q16 *
+                                BoardQ_RecipQ20((uint16_t)period_ticks)) >> 20);
+    }
     s_advance_q16 = advance_q16;
     s_advance_dirty = 0u;
   }
@@ -1571,8 +1760,618 @@ static void App1ms_ServiceFault(void)
   }
 }
 
+static uint8_t HallLearn_IsActive(void)
+{
+  return (uint8_t)((g_hall_learn_phase == HALL_LEARN_PHASE_ALIGN) ||
+                   (g_hall_learn_phase == HALL_LEARN_PHASE_SPIN) ||
+                   (g_hall_learn_phase == HALL_LEARN_PHASE_HAND));
+}
+
+static void HallLearn_StopDrive(void)
+{
+  BoardHallCol_SetHandHook(0u);
+  S3_StopSafe();
+  run_req = 0u;
+  s_run_last = 0u;
+  s_learn_sub = 0u;
+  s_learn_sub_ms = 0u;
+}
+
+static void HallLearn_Fail(uint8_t err)
+{
+  HallLearn_StopDrive();
+  g_hall_learn_err = err;
+  g_hall_learn_phase = HALL_LEARN_PHASE_FAIL;
+  g_hall_learn_cmd = HALL_LEARN_CMD_NONE;
+}
+
+/* ==================== 6-sector width self-learn (closed-loop steady speed) ====================
+ * Measures true 16kHz Hall edge durations at steady closed-loop speed (not hand-turn / slow I-f),
+ * converts to 6 static offsets ofs[k], validates [40..80] deg per sector, applies to RAM and
+ * optionally persists to Flash V2 (include_comp=1 so offsets+zero bias auto-load next power-up).
+ * Always stops the bridge on completion/failure. Runs in 1ms context from Flash. */
+#define SEC_PH_IDLE     (0u)
+#define SEC_PH_SETTLE   (1u)
+#define SEC_PH_MEAS     (2u)
+#define SEC_PH_SAVE     (3u)
+#define SEC_PH_DONE     (4u)
+#define SEC_PH_FAIL     (5u)
+
+volatile uint8_t  g_hall_sec_cmd = 0u;          /* 0=idle/abort, 1=measure+save Flash, 2=measure RAM only */
+volatile uint8_t  g_hall_sec_phase = SEC_PH_IDLE;
+volatile uint8_t  g_hall_sec_err = 0u;
+volatile uint8_t  g_hall_sec_progress = 0u;     /* 0..100 during MEAS */
+volatile uint16_t g_hall_sec_rpm = MOTOR_HALL_SEC_LEARN_RPM;
+volatile uint16_t g_hall_sec_ticks[6] = {0u};   /* last measured mean ticks per step 0..5 */
+
+static uint16_t s_sec_ms = 0u;
+static uint32_t s_sec_total_ms = 0u;
+static uint16_t s_sec_ok_ms = 0u;
+static uint8_t  s_sec_save_fl = 0u;
+static uint8_t  s_sec_from_seq = 0u;
+static int16_t  s_sec_prev_spd_ref = 0;
+static uint8_t  s_sec_prev_spd_en = 1u;
+
+static uint8_t SecLearn_IsActive(void)
+{
+  return (uint8_t)((g_hall_sec_phase == SEC_PH_SETTLE) ||
+                   (g_hall_sec_phase == SEC_PH_MEAS) ||
+                   (g_hall_sec_phase == SEC_PH_SAVE));
+}
+
+/* round(num * 65536 / den) for num < den, 64 <= den < 60000; no runtime divide. */
+static uint32_t SecLearn_FracQ16(uint32_t num, uint32_t den)
+{
+  uint32_t q = 0u;
+  uint8_t b;
+  for (b = 0u; b < 16u; b++)
+  {
+    num <<= 1;
+    q <<= 1;
+    if (num >= den)
+    {
+      num -= den;
+      q |= 1u;
+    }
+  }
+  if (num > (den >> 1u)) q += 1u;
+  return q;
+}
+
+static void SecLearn_Finish(uint8_t ok, uint8_t err)
+{
+  BoardSpd_SectorCapDisarm();
+  spd_en = s_sec_prev_spd_en;
+  spd_ref = s_sec_prev_spd_ref;
+  g_hall_sec_err = err;
+  g_hall_sec_phase = (ok != 0u) ? SEC_PH_DONE : SEC_PH_FAIL;
+  g_hall_sec_cmd = 0u;
+  if (ok != 0u)
+  {
+    g_hall_sec_progress = 100u;
+  }
+  if (s_sec_from_seq != 0u)
+  {
+    g_hall_learn_err = err;
+    g_hall_learn_phase = (ok != 0u) ? HALL_LEARN_PHASE_DONE : HALL_LEARN_PHASE_FAIL;
+    g_hall_learn_cmd = HALL_LEARN_CMD_NONE;
+  }
+  s_sec_from_seq = 0u;
+}
+
+/* Compute 6 mean sector durations -> cumulative Q16 boundaries -> ofs/scale.
+   Only touches live interpolation tables after all six sectors pass sanity checks. */
+static uint8_t SecLearn_ComputeAndApply(void)
+{
+  uint32_t avg[6], wq[6], sum_avg = 0u, sum_wq = 0u, cum = 0u;
+  uint16_t tofs[6], tscale[6];
+  uint8_t k;
+  uint32_t primask;
+
+  for (k = 0u; k < 6u; k++)
+  {
+    uint32_t cnt = hall_sec_cap_cnt[k];
+    if (cnt < 2u) return 0u; /* every sector must have been measured multiple times */
+    avg[k] = hall_sec_cap_sum[k] / cnt;
+    sum_avg += avg[k];
+  }
+  if ((sum_avg < 64u) || (sum_avg >= 60000u)) return 0u;
+
+  for (k = 0u; k < 6u; k++)
+  {
+    uint16_t t = (uint16_t)avg[k];
+    if (t > 65535u) return 0u;
+    g_hall_sec_ticks[k] = t;
+    wq[k] = SecLearn_FracQ16(avg[k], sum_avg);
+    /* [40, 80] deg window vs uniform 60deg = 10923 Q16 */
+    if ((wq[k] < 7282u) || (wq[k] > 14564u)) return 0u;
+    sum_wq += wq[k];
+  }
+  /* Fold rounding residual (<=6 LSB = 0.003 deg) into last sector so sum(width)==65536 exactly */
+  wq[5] = (uint32_t)((int32_t)wq[5] + (65536 - (int32_t)sum_wq));
+  for (k = 0u; k < 6u; k++)
+  {
+    tofs[k] = (uint16_t)(cum - ((uint32_t)k * 10923u));
+    tscale[k] = (uint16_t)(((wq[k] * 256u) + 5461u) / 10923u);
+    cum += wq[k];
+  }
+
+  primask = __get_PRIMASK();
+  __disable_irq();
+  for (k = 0u; k < 6u; k++)
+  {
+    hall_step_ofs_q16[k] = tofs[k];
+    hall_step_scale_q8[k] = tscale[k];
+  }
+  hall_step_geom_valid = 1u;
+  hall_sector_comp_en = 1u;
+  __set_PRIMASK(primask);
+  return 1u;
+}
+
+static uint8_t SecLearn_Begin(uint8_t save_fl, uint8_t from_seq)
+{
+  uint32_t rpm;
+  uint32_t packed;
+
+#if (MOTOR_HALL_SEC_LEARN_EN != 0u)
+  if ((HallLearn_IsActive() != 0u) || (s_state == APP_STATE_LEARN)) return 0u;
+
+  if (from_seq != 0u)
+  {
+    packed = g_hall_learn_packed;
+    if (BoardHall_ValidatePacked(packed) == 0u) packed = BoardHall_PackCurrentMap();
+    if (BoardHall_ValidatePacked(packed) == 0u) return 0u;
+    BoardHall_ApplyPackedRam(packed);
+  }
+
+  HallLearn_StopDrive();
+#if (MOTOR_HALL_LEARN_WEB_DEBUG == 0)
+  s_learn_auto_done = 1u;
+#endif
+  s_sec_prev_spd_ref = spd_ref;
+  s_sec_prev_spd_en = spd_en;
+  angle_mode = 0u;
+  spd_en = 1u;
+  rpm = (uint32_t)g_hall_sec_rpm;
+  if (rpm < 300u) rpm = 300u;
+  if (rpm > (uint32_t)BOARD_SPD_REF_MAX_RPM) rpm = (uint32_t)BOARD_SPD_REF_MAX_RPM;
+  g_hall_sec_rpm = (uint16_t)rpm;
+  spd_ref = (int16_t)rpm;
+
+  BoardSpd_SectorCapDisarm();
+  s_sec_ms = 0u;
+  s_sec_total_ms = 0u;
+  s_sec_ok_ms = 0u;
+  s_sec_save_fl = (save_fl != 0u) ? 1u : 0u;
+  s_sec_from_seq = (from_seq != 0u) ? 1u : 0u;
+  g_hall_sec_err = HALL_LEARN_ERR_NONE;
+  g_hall_sec_progress = 0u;
+  g_hall_sec_cmd = (save_fl != 0u) ? 1u : 2u;
+  g_hall_sec_phase = SEC_PH_SETTLE;
+
+  run_req = 1u; /* s_run_last==0 -> AppStage_Loop triggers normal AppStage_Start() */
+  return 1u;
+#else
+  (void)save_fl;
+  (void)from_seq;
+  (void)rpm;
+  return 0u;
+#endif
+}
+
+static void SecLearn_Service(void)
+{
+#if (MOTOR_HALL_SEC_LEARN_EN != 0u)
+  uint32_t target_edges = (uint32_t)MOTOR_HALL_SEC_LEARN_REVS * 6u;
+
+  /* External start request from idle/done/fail */
+  if (SecLearn_IsActive() == 0u)
+  {
+    if ((g_hall_sec_cmd == 1u) || (g_hall_sec_cmd == 2u))
+    {
+      uint8_t save_fl = (uint8_t)((g_hall_sec_cmd == 1u) ? 1u : 0u);
+      if (SecLearn_Begin(save_fl, 0u) == 0u)
+      {
+        HallLearn_StopDrive();
+        g_hall_sec_err = HALL_LEARN_ERR_BUSY;
+        g_hall_sec_phase = SEC_PH_FAIL;
+        g_hall_sec_cmd = 0u;
+      }
+    }
+    return;
+  }
+
+  /* Concurrent sequence self-learn started by someone else: release capture without
+     touching their motor drive. */
+  if (HallLearn_IsActive() != 0u)
+  {
+    BoardSpd_SectorCapDisarm();
+    g_hall_sec_err = HALL_LEARN_ERR_BUSY;
+    g_hall_sec_phase = SEC_PH_FAIL;
+    g_hall_sec_cmd = 0u;
+    s_sec_from_seq = 0u;
+    return;
+  }
+
+  if (s_sec_ms < 65535u) s_sec_ms++;
+  if (s_sec_total_ms < 0xFFFFFFFFu) s_sec_total_ms++;
+
+  /* Explicit abort (cmd=0 from Web/AI, or external run_req=0 stop) */
+  if ((g_hall_sec_cmd == 0u) && (g_hall_sec_phase != SEC_PH_SAVE))
+  {
+    HallLearn_StopDrive();
+    SecLearn_Finish(0u, HALL_LEARN_ERR_ABORT);
+    return;
+  }
+
+  if (g_hall_sec_phase == SEC_PH_SETTLE || g_hall_sec_phase == SEC_PH_MEAS)
+  {
+    if ((fault_code != (uint8_t)FAULT_NONE) || (udc_fault != 0u) ||
+        (g_board.ocp_latched != 0u) || (soft_oc != 0u) ||
+        ((g_board.moe_on == 0u) && (s_sec_total_ms > 100u)) ||
+        ((run_req == 0u) && (s_sec_total_ms > 30u)))
+    {
+      HallLearn_StopDrive();
+      SecLearn_Finish(0u, HALL_LEARN_ERR_FAULT);
+      return;
+    }
+  }
+
+  if (g_hall_sec_phase == SEC_PH_SETTLE)
+  {
+    int32_t spd_err = (int32_t)g_spd.speed_fb_rpm - (int32_t)g_hall_sec_rpm;
+    if (spd_err < 0) spd_err = -spd_err;
+    if ((s_state == APP_STATE_HALL_LOCK) && (foc_lock != 0u) && (spd_err <= 80))
+    {
+      if (s_sec_ok_ms < 60000u) s_sec_ok_ms++;
+      if (s_sec_ok_ms >= 400u)
+      {
+        BoardSpd_SectorCapArm();
+        g_hall_sec_phase = SEC_PH_MEAS;
+        g_hall_sec_progress = 0u;
+        s_sec_ms = 0u;
+      }
+    }
+    else
+    {
+      s_sec_ok_ms = 0u;
+    }
+    if ((g_hall_sec_phase == SEC_PH_SETTLE) && (s_sec_ms >= 10000u))
+    {
+      HallLearn_StopDrive();
+      SecLearn_Finish(0u, HALL_LEARN_ERR_TIMEOUT);
+    }
+    return;
+  }
+
+  if (g_hall_sec_phase == SEC_PH_MEAS)
+  {
+    uint32_t edges = hall_sec_cap_edges;
+    if (s_state != APP_STATE_HALL_LOCK)
+    {
+      HallLearn_StopDrive();
+      SecLearn_Finish(0u, HALL_LEARN_ERR_FAULT);
+      return;
+    }
+    if (target_edges < 24u) target_edges = 24u;
+    if (target_edges > 240u) target_edges = 240u;
+    g_hall_sec_progress = (uint8_t)((edges * 100u) / target_edges);
+    if (edges >= target_edges)
+    {
+      BoardSpd_SectorCapDisarm();
+      HallLearn_StopDrive(); /* bridge off before any Flash write; also standardizes end state */
+      if (SecLearn_ComputeAndApply() == 0u)
+      {
+        SecLearn_Finish(0u, HALL_LEARN_ERR_SEC_GEOM);
+      }
+      else if (s_sec_save_fl != 0u)
+      {
+        g_hall_sec_progress = 100u;
+        g_hall_sec_phase = SEC_PH_SAVE;
+        s_sec_ms = 0u;
+      }
+      else
+      {
+        SecLearn_Finish(1u, HALL_LEARN_ERR_NONE);
+      }
+    }
+    else if (s_sec_ms >= 5000u)
+    {
+      HallLearn_StopDrive();
+      SecLearn_Finish(0u, HALL_LEARN_ERR_TIMEOUT);
+    }
+    return;
+  }
+
+  if (g_hall_sec_phase == SEC_PH_SAVE)
+  {
+    if (g_board.moe_on != 0u)
+    {
+      HallLearn_StopDrive();
+      if (s_sec_ms > 2000u)
+      {
+        SecLearn_Finish(0u, HALL_LEARN_ERR_FLASH_BUSY);
+      }
+      return;
+    }
+    if (s_sec_ms >= 60u) /* settle after MOE off before Flash erase stalls IRQs */
+    {
+      uint32_t pk = BoardHall_PackCurrentMap();
+      /* include_comp=1 is mandatory so Hall_Load applies ofs/scale + sector_en flag */
+      if (BoardHall_SaveFlash(pk, 1u) != 0u)
+      {
+        g_hall_learn_packed = pk;
+        SecLearn_Finish(1u, HALL_LEARN_ERR_NONE);
+      }
+      else
+      {
+        SecLearn_Finish(0u, HALL_LEARN_ERR_FLASH);
+      }
+    }
+    return;
+  }
+#endif
+}
+
+/* Commits packed order to RAM (and optionally Flash). Always stops bridge. */
+static uint8_t HallLearn_Commit(uint32_t packed, uint8_t save_flash,
+                                uint8_t inc_comp)
+{
+  HallLearn_StopDrive();
+  if (BoardHall_ValidatePacked(packed) == 0u)
+  {
+    g_hall_learn_err = HALL_LEARN_ERR_BAD_PACKED;
+    g_hall_learn_phase = HALL_LEARN_PHASE_FAIL;
+    return 0u;
+  }
+  BoardHall_ApplyPackedRam(packed);
+  if (save_flash != 0u)
+  {
+    g_hall_learn_phase = HALL_LEARN_PHASE_SAVE;
+    if (BoardHall_SaveFlash(packed, inc_comp) == 0u)
+    {
+      g_hall_learn_err = HALL_LEARN_ERR_FLASH;
+      g_hall_learn_phase = HALL_LEARN_PHASE_FAIL;
+      return 0u;
+    }
+  }
+  g_hall_learn_err = HALL_LEARN_ERR_NONE;
+  g_hall_learn_phase = HALL_LEARN_PHASE_DONE;
+  return 1u;
+}
+
+static void HallLearn_StartPowered(void)
+{
+  HallLearn_StopDrive();
+  BoardComp_ClearFault();
+  BoardPwm_BreakEnable();
+  BoardIl_Reset();
+  BoardSpd_Reset();
+  BoardHall_Poll();
+  BoardHallCol_Reset(0u);
+  s_learn_sub = LEARN_SUB_ALIGN;
+  s_learn_sub_ms = 0u;
+  s_learn_total_ms = 0u;
+  s_ol_step_q8 = 0;
+  s_ol_phase_acc = 0;
+  s_step = S3_HallToStep(g_board.hall_state);
+  s_angle_q16 = (uint16_t)(S3_StepToDAxis(s_step) +
+                           (uint16_t)hall_compensation);
+  s_step_last = 0xFFu;
+  s_hall_state_last = 0xFFu;
+  fault_code = (uint8_t)FAULT_NONE;
+  AppState_Set(APP_STATE_LEARN);
+  g_hall_learn_err = HALL_LEARN_ERR_NONE;
+  g_hall_learn_phase = HALL_LEARN_PHASE_ALIGN;
+  BoardPwm_SetTestMidDuty();
+  BoardPwm_EnableAll();
+  BoardPwm_MoeEnable(ENABLE);
+  run_req = 1u;
+  s_run_last = 1u; /* already started here: do not re-trigger AppStage_Start */
+}
+
+static void HallLearn_StartByMode(uint8_t mode)
+{
+  if (g_hall_learn_en == 0u)
+  {
+    HallLearn_Fail(HALL_LEARN_ERR_MODE_OFF);
+    return;
+  }
+  if (mode == 1u)
+  {
+    HallLearn_StopDrive();
+    BoardHallCol_Reset(1u);
+    s_learn_total_ms = 0u;
+    g_hall_learn_err = HALL_LEARN_ERR_NONE;
+    g_hall_learn_phase = HALL_LEARN_PHASE_HAND;
+  }
+  else if (mode == 2u)
+  {
+    if (udc_fault != 0u)
+      HallLearn_Fail(HALL_LEARN_ERR_FAULT);
+    else
+      HallLearn_StartPowered();
+  }
+  else
+  {
+    HallLearn_Fail(HALL_LEARN_ERR_MODE_OFF);
+  }
+}
+
+static void App1ms_ServiceHallLearn(void)
+{
+  uint8_t cmd = g_hall_learn_cmd;
+  uint8_t m_sel = 0u;
+  int8_t ev;
+
+  /* Firmware only clears cmd on completion/fail; hence cmd==0 while active
+     means the user explicitly aborted. */
+  if ((HallLearn_IsActive() != 0u) && (cmd == HALL_LEARN_CMD_NONE))
+  {
+    HallLearn_Fail(HALL_LEARN_ERR_ABORT);
+    return;
+  }
+
+  if (cmd != HALL_LEARN_CMD_NONE)
+  {
+#if (MOTOR_HALL_LEARN_WEB_DEBUG == 0)
+    s_learn_auto_done = 1u; /* manual command suppresses power-up auto start */
+#endif
+    if (cmd == HALL_LEARN_CMD_START)
+    {
+      if (HallLearn_IsActive() == 0u)
+      {
+        m_sel = (g_hall_learn_sel_mode != 0u) ? g_hall_learn_sel_mode : g_hall_learn_mode;
+        HallLearn_StartByMode(m_sel);
+        return; /* supervision/timer starts on the next 1 ms tick */
+      }
+      /* Already running with cmd held at START (1): do NOT return here.
+         Fall through to 1 ms timer, supervision and ALIGN->SPIN transition.
+         Writing cmd=0 is still the explicit abort path above. */
+    }
+    else
+    {
+      if (cmd == HALL_LEARN_CMD_APPLY_RAM)
+      {
+        (void)HallLearn_Commit(g_hall_learn_packed, 0u, 0u);
+      }
+      else if (cmd == HALL_LEARN_CMD_SAVE_FLASH)
+      {
+        HallLearn_StopDrive();
+        if (g_board.moe_on != 0u)
+        {
+          g_hall_learn_err = HALL_LEARN_ERR_FLASH_BUSY;
+          g_hall_learn_phase = HALL_LEARN_PHASE_FAIL;
+        }
+        else
+        {
+          (void)HallLearn_Commit(g_hall_learn_packed, 1u,
+                                 g_hall_learn_save_comp);
+        }
+      }
+      else if (cmd == HALL_LEARN_CMD_RELOAD_FL)
+      {
+        HallLearn_StopDrive();
+        if (BoardHall_LoadFromFlash() != 0u)
+        {
+          g_hall_learn_packed = BoardHall_PackCurrentMap();
+          g_hall_learn_err = HALL_LEARN_ERR_NONE;
+          g_hall_learn_phase = HALL_LEARN_PHASE_DONE;
+        }
+        else
+        {
+          g_hall_learn_err = HALL_LEARN_ERR_FLASH;
+          g_hall_learn_phase = HALL_LEARN_PHASE_FAIL;
+        }
+      }
+      else if (cmd == HALL_LEARN_CMD_DEFAULT_RAM)
+      {
+        HallLearn_StopDrive();
+        BoardHall_ApplyDefaultMapRam();
+        g_hall_learn_packed = BoardHall_PackCurrentMap();
+        g_hall_learn_err = HALL_LEARN_ERR_NONE;
+        g_hall_learn_phase = HALL_LEARN_PHASE_DONE;
+      }
+      g_hall_learn_cmd = HALL_LEARN_CMD_NONE;
+      return;
+    }
+  }
+
+  if (HallLearn_IsActive() == 0u)
+  {
+    g_hall_learn_event = 0;
+#if (MOTOR_HALL_LEARN_WEB_DEBUG == 0)
+    /* Normal self-learn mode: auto start once after power-up delay by macro mode. */
+    if (s_learn_auto_done == 0u)
+    {
+      if (s_learn_boot_ms < 0xFFFFFFFFu) s_learn_boot_ms++;
+      if (s_learn_boot_ms >= (uint32_t)MOTOR_HALL_LEARN_AUTO_DELAY_MS)
+      {
+        s_learn_auto_done = 1u;
+        if ((g_hall_learn_mode != 0u) && (run_req == 0u) && (g_board.moe_on == 0u))
+        {
+          HallLearn_StartByMode(g_hall_learn_mode);
+        }
+      }
+    }
+#endif
+    return;
+  }
+
+  s_learn_total_ms++;
+
+  ev = g_hall_learn_event;
+  if (ev != 0)
+  {
+    g_hall_learn_event = 0;
+    if (ev < 0)
+    {
+      HallLearn_Fail((uint8_t)(-ev));
+      return;
+    }
+#if (MOTOR_HALL_SEC_LEARN_EN != 0u)
+    /* Sequence template verified: chain closed-loop 6-sector width self-learn so
+       sector offsets are measured per motor and saved to Flash alongside sequence.
+       Keep g_hall_learn_phase=SECTOR(7) until SecLearn_Service finishes everything. */
+    if (SecLearn_Begin((uint8_t)(g_hall_learn_auto_save != 0u ? 1u : 2u), 1u) != 0u)
+    {
+      g_hall_learn_phase = HALL_LEARN_PHASE_SECTOR;
+      g_hall_learn_err = HALL_LEARN_ERR_NONE;
+      g_hall_learn_cmd = HALL_LEARN_CMD_NONE;
+      return;
+    }
+#endif
+    (void)HallLearn_Commit(g_hall_learn_packed, g_hall_learn_auto_save,
+                           g_hall_learn_save_comp);
+    g_hall_learn_cmd = HALL_LEARN_CMD_NONE;
+    return;
+  }
+
+  if (g_hall_learn_phase == HALL_LEARN_PHASE_HAND)
+  {
+    if (s_learn_total_ms >= (uint32_t)MOTOR_HALL_LEARN_HAND_TIMEOUT_MS)
+    {
+      HallLearn_Fail(HALL_LEARN_ERR_TIMEOUT);
+    }
+    return;
+  }
+
+  /* Powered ALIGN/SPIN supervision: latch first fault and stop, never retry. */
+  if ((g_board.ocp_latched != 0u) || (soft_oc != 0u) ||
+      (udc_fault != 0u) || (fault_code != (uint8_t)FAULT_NONE) ||
+      (s_state != APP_STATE_LEARN) || (run_req == 0u) ||
+      ((g_board.moe_on == 0u) && (s_learn_total_ms > 10u)))
+  {
+    HallLearn_Fail(HALL_LEARN_ERR_FAULT);
+    return;
+  }
+  if (s_learn_total_ms >= (uint32_t)MOTOR_HALL_LEARN_TIMEOUT_MS)
+  {
+    HallLearn_Fail(HALL_LEARN_ERR_TIMEOUT);
+    return;
+  }
+
+  if (s_learn_sub_ms < 65535u) s_learn_sub_ms++;
+  if ((s_learn_sub == LEARN_SUB_ALIGN) &&
+      (s_learn_sub_ms >= (uint16_t)MOTOR_HALL_LEARN_ALIGN_MS))
+  {
+    s_learn_sub = LEARN_SUB_SPIN;
+    s_learn_sub_ms = 0u;
+    s_ol_phase_acc = 0;
+    BoardSpd_Reset();
+    BoardHallCol_Reset(0u); /* drops align dither, arms SPIN collector */
+    g_hall_learn_phase = HALL_LEARN_PHASE_SPIN;
+  }
+}
+
 static void App1ms_ServiceState(void)
 {
+  if (s_state == APP_STATE_LEARN)
+  {
+    BoardSpd_Run(0u);
+    return;
+  }
   if ((run_req != 0u) && (g_board.moe_on != 0u) &&
       (g_board.ocp_latched == 0u) && (soft_oc == 0u))
   {
@@ -1846,9 +2645,9 @@ static void App1ms_ServiceStall(void)
     s_drop_ms = 0u;
     return;
   }
-  if (s_state == APP_STATE_CAL)
+  if ((s_state == APP_STATE_CAL) || (s_state == APP_STATE_LEARN))
   {
-    /* Calibration has its own fixed time/edge limits. */
+    /* Calibration/self-learn has its own limits and fault handler. */
     s_drop_ms = 0u;
     return;
   }
@@ -1943,7 +2742,7 @@ static void App1ms_ServiceZeroSpd(void)
     s_stop_ramp_active = 0u;
     return;
   }
-  if (s_state == APP_STATE_CAL)
+  if ((s_state == APP_STATE_CAL) || (s_state == APP_STATE_LEARN))
   {
     s_stop_ramp_active = 0u;
     return;
@@ -2003,8 +2802,25 @@ static void App1ms_ServiceZeroSpd(void)
   run_req = 0u;
 }
 
+/* Hard safety clamp on user target commands (runs every 1 ms regardless of source:
+   Web UI, raw SWD write, Watch or /api/ai). Out-of-range targets are pulled back
+   to the safe threshold rather than allowed to wind up into OVP / loss of sync. */
+static void App1ms_ClampUserCmds(void)
+{
+  if (spd_ref > (int16_t)BOARD_SPD_REF_MAX_RPM)
+    spd_ref = (int16_t)BOARD_SPD_REF_MAX_RPM;
+  else if (spd_ref < (int16_t)(-BOARD_SPD_REF_MAX_RPM))
+    spd_ref = (int16_t)(-BOARD_SPD_REF_MAX_RPM);
+
+  if (iq_ref > (int16_t)BOARD_ISET_MAX_CNT)
+    iq_ref = (int16_t)BOARD_ISET_MAX_CNT;
+  else if (iq_ref < (int16_t)(-BOARD_ISET_MAX_CNT))
+    iq_ref = (int16_t)(-BOARD_ISET_MAX_CNT);
+}
+
 void AppStage_On1ms(void)
 {
+  App1ms_ClampUserCmds();
   App1ms_ServiceUdc();
 #if (BOARD_S1_SOFT_OC_ENABLE != 0)
   App1ms_ServiceSoftOc();
@@ -2029,6 +2845,8 @@ void AppStage_On1ms(void)
 
   App1ms_UpdateOl();
   App1ms_CalUpdate();
+  App1ms_ServiceHallLearn();
+  SecLearn_Service();
 
 #if (BOARD_IF_USE_ID != 0)
   if ((s_state == APP_STATE_HALL_LOCK) &&
@@ -2103,14 +2921,31 @@ RAM_FN static void AppPwm_UpdateHallSample(void)
       }
       s_cal_step_last = s_step;
     }
+    if ((s_state == APP_STATE_LEARN) &&
+        (g_hall_learn_phase == HALL_LEARN_PHASE_SPIN))
+    {
+      int8_t ev = BoardHallCol_FeedEdge(g_board.hall_state,
+                                        g_board.jeoseq_count);
+      if (ev != 0) g_hall_learn_event = ev;
+    }
   }
 }
 
-RAM_HOT static void AppPwm_UpdateElectricalAngle(void)
+/* LEARN and CAL angle update only run during hall learning / coarse zero-offset
+   calibration (never in normal HALL_LOCK FOC); keep them in Flash to save RAMCODE1. */
+static void AppPwm_UpdateLearnCalAngle(void)
 {
-  if (s_state == APP_STATE_CAL)
+  if (s_state == APP_STATE_LEARN)
   {
-    /* Simulated angle drives the current loop; Hall angle is observed only. */
+    int16_t dth = Ol_AccumulateStep(&s_ol_phase_acc, s_ol_step_q8);
+    s_angle_q16 = (uint16_t)(s_angle_q16 + (uint16_t)dth);
+    s_hall_raw_q16 = HallAngInterpRaw(s_step);
+    s_hall_angle_q16 = (uint16_t)(s_hall_raw_q16 +
+                                  (uint16_t)hall_compensation);
+    return;
+  }
+  /* Simulated angle drives the current loop; Hall angle is observed only. */
+  {
     int16_t dth = Ol_AccumulateStep(&s_cal_phase_acc, s_cal_step_q8);
 
     s_angle_q16 = (uint16_t)(s_angle_q16 + (uint16_t)dth);
@@ -2131,6 +2966,13 @@ RAM_HOT static void AppPwm_UpdateElectricalAngle(void)
         cal_zero_coarse_q16 = (int16_t)(cal_angle_diff_q16 +
             ((((BOARD_CAL_IQ_CNT < 0) ? 1u : 0u) ^
               ((dir_inv != 0u) ? 1u : 0u)) != 0u ? -DEG90_Q16 : DEG90_Q16));
+        if (s_cal_z_have_ref == 0u)
+        {
+          s_cal_z_ref = cal_zero_coarse_q16;
+          s_cal_z_have_ref = 1u;
+        }
+        s_cal_z_sum += (int32_t)(int16_t)(cal_zero_coarse_q16 - s_cal_z_ref);
+        if (cal_zero_n < 65535u) cal_zero_n++;
       }
     }
     else
@@ -2138,6 +2980,14 @@ RAM_HOT static void AppPwm_UpdateElectricalAngle(void)
       cal_hall_angle_q16 = 0u;
       cal_angle_diff_q16 = 0;
     }
+  }
+}
+
+RAM_HOT static void AppPwm_UpdateElectricalAngle(void)
+{
+  if ((s_state == APP_STATE_LEARN) || (s_state == APP_STATE_CAL))
+  {
+    AppPwm_UpdateLearnCalAngle();
     return;
   }
   if (s_state == APP_STATE_IF_RUN)

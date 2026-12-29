@@ -34,8 +34,23 @@ extern volatile uint16_t hall_sector_avg_ticks[7];
 extern volatile uint16_t hall_step_ofs_q16[6];
 extern volatile uint16_t hall_step_scale_q8[6];
 extern volatile uint8_t  hall_step_geom_valid;
+/* Runtime switch for sector geometry correction (0=neutral fixed 60deg). */
+extern volatile uint8_t  hall_sector_comp_en;
+
+/* Sector-width self-learn raw capture (indexed by step 0..5 of sector just ended).
+   1ms task calls Arm/Disarm; PWM edge ISR accumulates when hall_sec_cap_en=1. */
+extern volatile uint8_t  hall_sec_cap_en;
+extern volatile uint8_t  hall_sec_cap_edges;
+extern volatile uint16_t hall_sec_cap_cnt[6];
+extern volatile uint32_t hall_sec_cap_sum[6];
+void BoardSpd_SectorCapArm(void);
+void BoardSpd_SectorCapDisarm(void);
 
 void BoardSpd_Init(void);
+/* Clear ofs/scale to neutral and disable sector comp; also resets sector tick stats. */
+void BoardSpd_ClearHallGeometry(void);
+/* Rebuild positive/negative Hall adjacency from current s_step_map (after map change). */
+void BoardSpd_RebuildHallMap(void);
 void BoardSpd_Reset(void);
 /* After handoff: seed speed feedback and integrator to avoid an iq hole. */
 void BoardSpd_Seed(int16_t rpm_feedback, int16_t iq_seed);
