@@ -24,6 +24,17 @@ typedef struct
 
 extern BoardSpd_t g_spd;
 
+/* Per Hall state duration in PWM ticks, index 1..6 (0 unused). Diagnostic. */
+extern volatile uint16_t hall_sector_ticks[7];
+extern volatile uint16_t hall_sector_avg_ticks[7];
+
+/* Learned per-step Hall geometry (index = step 0..5 in rotation order).
+   ofs_q16 = base angle offset vs step*60deg; scale_q8 = width/60deg (256 nom).
+   geom_valid = 1 once all six sectors have been measured. */
+extern volatile uint16_t hall_step_ofs_q16[6];
+extern volatile uint16_t hall_step_scale_q8[6];
+extern volatile uint8_t  hall_step_geom_valid;
+
 void BoardSpd_Init(void);
 void BoardSpd_Reset(void);
 /* After handoff: seed speed feedback and integrator to avoid an iq hole. */

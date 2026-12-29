@@ -26,14 +26,32 @@ typedef enum
 extern volatile uint8_t  fault_code;
 extern volatile uint16_t fault_flags;
 
+/* 角度源/模式：0=正常霍尔启动，1=模拟角度 Iq 强拖校准（启动时锁存）。 */
+extern volatile uint8_t  angle_mode;
+/* 校准模拟角度转速（机械 rpm，绝对值 1..1000，Watch 可实时修改）。 */
+extern volatile int16_t  cal_rpm;
+/* 校准观测变量（仅校准模式刷新）。 */
+extern volatile uint8_t  cal_result;
+extern volatile uint16_t cal_ms;
+extern volatile uint16_t cal_sim_angle_q16;
+extern volatile uint16_t cal_hall_angle_q16;
+extern volatile int16_t  cal_angle_diff_q16;
+extern volatile int16_t  cal_edge_diff_q16;
+extern volatile int16_t  cal_zero_coarse_q16;
+extern volatile int8_t   cal_hall_dir;
+extern volatile uint16_t cal_hall_edges;
+extern volatile int16_t  cal_iq_ref;
+extern volatile uint8_t  cal_dir_mismatch;
+
+/* 正常模式角度观测（每个 PWM 周期刷新，Q16 电角度）。 */
+extern volatile uint16_t dbg_angle_q16;
+extern volatile uint16_t dbg_hall_raw_q16;
+extern volatile uint16_t dbg_hall_angle_q16;
+
 void AppStage_Init(void);
 void AppStage_On1ms(void);
 void AppStage_OnPwmTick(void);
 void AppStage_Loop(void);
-uint8_t AppStage_GetLock(void); /* 1=Hall closed-loop FOC */
-uint8_t AppStage_GetState(void); /* 0=IDLE, 1=IF_RUN, 2=HALL_LOCK */
-uint8_t AppStage_GetHallInvalid(void); /* 1 ms Hall invalid flag */
-int16_t AppStage_GetSpdFb(void);
 
 #ifdef __cplusplus
 }

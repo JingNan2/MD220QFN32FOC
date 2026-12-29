@@ -10,8 +10,30 @@
 #include "board_ctx.h"
 #include "board_pi.h"
 #include "board_qmath.h"
+#include "board_hall.h"
 
 BoardSpd_t g_spd;
+
+/* Diagnostic: duration of each Hall state 1..6 in PWM ticks (index 0 unused).
+   hall_sector_ticks = latest sample, hall_sector_avg_ticks = 4-sample EMA. */
+volatile uint16_t hall_sector_ticks[7];
+volatile uint16_t hall_sector_avg_ticks[7];
+
+#if (BOARD_HALL_SECTOR_COMP_EN != 0)
+/* Learned per-step Hall geometry, indexed by step 0..5 (rotation order).
+   ofs   = base angle offset vs step*60deg, Q16 angle counts.
+   scale = sector width / 60deg in Q8 (256 = nominal).
+   Valid is 0 until all six sectors have been measured. */
+volatile uint16_t hall_step_ofs_q16[6];
+volatile uint16_t hall_step_scale_q8[6];
+volatile uint8_t  hall_step_geom_valid = 0u;
+/* Edges seen since power-up; the geometry is latched after a couple of
+   electrical revolutions so a dithering or accelerating rotor cannot
+   corrupt the tables. */
+static uint16_t s_geom_edge_cnt = 0u;
+#define SPD_GEOM_MIN_EDGES   (18u)
+#define SPD_GEOM_MIN_RPM     (300)
+#endif
 
 static BoardPi_t s_speed_pi;
 static uint8_t s_last_hall_state = 0u;
@@ -54,23 +76,37 @@ static uint8_t s_edge_dt_count = 0u;
 #define SPD_RPM_SCALE \
   ((uint32_t)((10u * SPD_TICK_HZ) / (16u * BOARD_POLE_PAIRS)))
 
-/* CW sequence: 1-3-2-6-4-5-1 */
-RAM_FN static uint8_t Spd_NextCw(uint8_t hall_state)
-{
-  switch (hall_state)
-  {
-    case 1u: return 3u;
-    case 3u: return 2u;
-    case 2u: return 6u;
-    case 6u: return 4u;
-    case 4u: return 5u;
-    case 5u: return 1u;
-    default: return 0u;
-  }
-}
+/* 初始化时生成邻接表；边沿处理中直接查表，不扫描学习映射。 */
+static uint8_t s_next_positive[7];
+static uint8_t s_next_negative[7];
 
 void BoardSpd_Init(void)
 {
+  uint8_t state;
+  uint8_t step;
+  uint8_t state_by_step[6];
+
+#if (BOARD_HALL_SECTOR_COMP_EN != 0)
+  for (step = 0u; step < 6u; step++)
+  {
+    hall_step_ofs_q16[step] = 0u;
+    hall_step_scale_q8[step] = 256u;
+  }
+  hall_step_geom_valid = 0u;
+  s_geom_edge_cnt = 0u;
+#endif
+
+  /* BoardHall_Init 已加载映射，按 step 建立正、反向邻接关系。 */
+  for (state = 1u; state <= 6u; state++)
+  {
+    state_by_step[BoardHall_GetStep(state)] = state;
+  }
+  for (step = 0u; step < 6u; step++)
+  {
+    state = state_by_step[step];
+    s_next_positive[state] = state_by_step[(step == 5u) ? 0u : (step + 1u)];
+    s_next_negative[state] = state_by_step[(step == 0u) ? 5u : (step - 1u)];
+  }
   BoardPi_Init(&s_speed_pi,
                BOARD_PI_SPD_KP, BOARD_PI_SPD_KI, BOARD_PI_KC,
                BOARD_SPD_IQ_MAX, (int16_t)(-BOARD_SPD_IQ_BRAKE));
@@ -150,15 +186,6 @@ void BoardSpd_Seed(int16_t rpm_feedback, int16_t iq_seed)
   s_speed_tick_ms = 0u;
 }
 
-RAM_FN static uint8_t Spd_IsValidStep(uint8_t previous, uint8_t current)
-{
-  if ((Spd_NextCw(previous) == current) || (Spd_NextCw(current) == previous))
-  {
-    return 1u;
-  }
-  return 0u;
-}
-
 RAM_FN static void Spd_PushEdgePeriod(uint32_t dt_ticks)
 {
   s_edge_dt_sum -= s_edge_dt_buf[s_edge_dt_index];
@@ -192,7 +219,6 @@ RAM_FN static void Spd_UpdateEdgePeriodMs(uint32_t dt_ticks)
 RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick)
 {
   uint32_t dt_ticks;
-  uint8_t cw;
 
   if ((hall_state < 1u) || (hall_state > 6u))
   {
@@ -209,15 +235,19 @@ RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick)
   {
     return;
   }
-  if (Spd_IsValidStep(s_last_hall_state, hall_state) == 0u)
+  /* 合法性与方向一次判定：step 递增为正，逆序为负。 */
+  if (s_next_positive[s_last_hall_state] == hall_state)
+  {
+    s_speed_sign = 1;
+  }
+  else if (s_next_negative[s_last_hall_state] == hall_state)
+  {
+    s_speed_sign = -1;
+  }
+  else
   {
     return;
   }
-
-  /* CCW Hall sequence is forward for our wiring; CW means the rotor is
-     turning against the commanded direction. */
-  cw = (Spd_NextCw(s_last_hall_state) == hall_state) ? 1u : 0u;
-  s_speed_sign = (cw != 0u) ? -1 : 1;
 
   dt_ticks = now_tick - s_last_edge_tick;
   if ((dt_ticks < 4u) || (dt_ticks > (SPD_TICK_HZ / 2u)))
@@ -225,6 +255,30 @@ RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick)
     s_last_hall_state = hall_state;
     s_last_edge_tick = now_tick;
     return;
+  }
+
+  /* The previous Hall state has just ended; record how long it lasted. */
+  {
+    uint8_t prev_state = s_last_hall_state;
+    uint16_t duration = (uint16_t)dt_ticks;
+
+    hall_sector_ticks[prev_state] = duration;
+    if (hall_sector_avg_ticks[prev_state] == 0u)
+    {
+      hall_sector_avg_ticks[prev_state] = duration;
+    }
+    else
+    {
+      hall_sector_avg_ticks[prev_state] =
+          (uint16_t)((((uint32_t)hall_sector_avg_ticks[prev_state] * 3u) +
+                      duration) >> 2);
+    }
+#if (BOARD_HALL_SECTOR_COMP_EN != 0)
+    if (s_geom_edge_cnt < 60000u)
+    {
+      s_geom_edge_cnt++;
+    }
+#endif
   }
 
   Spd_PushEdgePeriod(dt_ticks);
@@ -329,11 +383,92 @@ static void Spd_UpdateRpm(void)
                                   rpm) / SPD_EMA_DIV);
 }
 
+#if (BOARD_HALL_SECTOR_COMP_EN != 0)
+/* One electrical period in Q16 angle counts. */
+#define SPD_DEG60_Q16    (10923u)
+#define SPD_PERIOD_Q16   (65536u)
+
+/* Derive the per-step Hall geometry from the measured sector durations.
+   Hall sensors are never exactly 60 deg apart, so a fixed step*60deg model
+   makes the interpolated angle sawtooth by the sector width error. This runs
+   in the 1 ms task (division is allowed here) and writes two small tables:
+     ofs[step]   = accumulated width error at the sector start (Q16)
+     scale[step] = actual sector width / 60deg in Q8
+   A 4-sample EMA keeps the widths stable, so the tables settle quickly. */
+static void Spd_UpdateHallGeometry(void)
+{
+  uint32_t width[6];
+  uint32_t total = 0u;
+  uint32_t acc = 0u;
+  int32_t base;
+  int16_t speed_abs;
+  uint8_t state;
+  uint8_t step;
+
+  /* Latch once: the Hall placement is mechanical and does not change with
+     load. Re-learning online would feed a hunting rotor back into the angle. */
+  if (hall_step_geom_valid != 0u)
+  {
+    return;
+  }
+  speed_abs = g_spd.speed_fb_rpm;
+  if (speed_abs < 0)
+  {
+    speed_abs = (int16_t)(-speed_abs);
+  }
+  if ((speed_abs < (int16_t)SPD_GEOM_MIN_RPM) ||
+      (s_geom_edge_cnt < SPD_GEOM_MIN_EDGES))
+  {
+    return;
+  }
+
+  for (step = 0u; step < 6u; step++)
+  {
+    width[step] = 0u;
+  }
+  for (state = 1u; state <= 6u; state++)
+  {
+    step = BoardHall_GetStep(state);
+    width[step] = hall_sector_avg_ticks[state];
+  }
+  for (step = 0u; step < 6u; step++)
+  {
+    if (width[step] == 0u)
+    {
+      /* Not all sectors measured yet: keep the nominal model. */
+      return;
+    }
+    total += width[step];
+  }
+  if (total < 60u)
+  {
+    return;
+  }
+
+  for (step = 0u; step < 6u; step++)
+  {
+    uint32_t width_q16 = ((width[step] * SPD_PERIOD_Q16) + (total / 2u)) / total;
+
+    /* Base offset = actual cumulative angle - nominal step*60deg. */
+    base = (int32_t)acc - ((int32_t)step * (int32_t)SPD_DEG60_Q16);
+    hall_step_ofs_q16[step] = (uint16_t)((int16_t)base);
+    /* Slope scale: sweep the real width instead of a fixed 60 deg. */
+    hall_step_scale_q8[step] =
+        (uint16_t)(((width_q16 << 8) + (SPD_DEG60_Q16 / 2u)) / SPD_DEG60_Q16);
+    acc += width_q16;
+  }
+  hall_step_geom_valid = 1u;
+}
+#endif
+
 void BoardSpd_On1ms(void)
 {
   uint32_t now_tick = g_board.jeoseq_count;
 
   Spd_UpdateRpm();
+#if (BOARD_HALL_SECTOR_COMP_EN != 0)
+  Spd_UpdateHallGeometry();
+#endif
 
   if ((s_hall_edge_seen != 0u) &&
       ((now_tick - s_last_edge_tick) > SPD_TIMEOUT_TICKS))

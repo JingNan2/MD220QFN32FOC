@@ -26,12 +26,12 @@ void BoardIsrTim_Init(void)
   TIM_Cmd(TIM14, ENABLE);
 }
 
-RAM_FN uint16_t BoardIsrTim_Cnt(void)
+RAM_HOT uint16_t BoardIsrTim_Cnt(void)
 {
   return (uint16_t)TIM14->CNT;
 }
 
-RAM_FN uint16_t BoardIsrTim_Delta(uint16_t t0, uint16_t t1)
+RAM_HOT uint16_t BoardIsrTim_Delta(uint16_t t0, uint16_t t1)
 {
   return (uint16_t)(t1 - t0); /* uint16 wrap OK for ISR << 1.3ms */
 }

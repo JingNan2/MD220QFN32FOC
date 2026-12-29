@@ -14,7 +14,6 @@ void BoardPwm_SetCompareUVW(uint16_t ccr1, uint16_t ccr2, uint16_t ccr3);
 void BoardPwm_SetTestMidDuty(void);
 void BoardPwm_EnableAll(void);
 void BoardPwm_BreakEnable(void);
-void BoardPwm_BreakDisable(void);
 void BoardPwm_BreakIRQHandler(void);
 
 #ifdef __cplusplus

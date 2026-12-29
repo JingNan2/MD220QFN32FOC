@@ -17,7 +17,7 @@
           <Device>YS32F031E6S7</Device>
           <Vendor>YSpring</Vendor>
           <PackID>YSPRING.YS32F031.0.0.27</PackID>
-          <Cpu>IRAM(0x20000000,0x1000) IROM(0x08000000,0x7000) CPUTYPE("Cortex-M0") CLOCK(12000000) ELITTLE</Cpu>
+          <Cpu>IRAM(0x20000000,0x1000) IROM(0x08000000,0x6E00) CPUTYPE("Cortex-M0") CLOCK(12000000) ELITTLE</Cpu>
           <FlashUtilSpec></FlashUtilSpec>
           <StartupFile></StartupFile>
           <FlashDriverDll>UL2CM3(-S0 -C0 -P0 -FD20000000 -FC1000 -FN1 -FF0YS32F031_32KB -FS08000000 -FL07000 -FP0($$Device:YS32F031E6S7$Flash\YS32F031_32KB.FLM))</FlashDriverDll>
@@ -185,6 +185,7 @@
             <RvdsVP>0</RvdsVP>
             <RvdsMve>0</RvdsMve>
             <RvdsCdeCp>0</RvdsCdeCp>
+            <nBranchProt>0</nBranchProt>
             <hadIRAM2>0</hadIRAM2>
             <hadIROM2>0</hadIROM2>
             <StupSel>8</StupSel>
@@ -250,7 +251,7 @@
               <IROM>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0x7000</Size>
+                <Size>0x6e00</Size>
               </IROM>
               <XRAM>
                 <Type>0</Type>
@@ -275,7 +276,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0x7000</Size>
+                <Size>0x6e00</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>

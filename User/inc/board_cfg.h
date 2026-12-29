@@ -18,10 +18,11 @@
 /* ---- Stage gate ---- */
 #define APP_STAGE                 (5)
 
-/* IRQ hot path placement:
- * 1 = execute from zero-wait SRAM (RAMCODE1 scatter region)
- * 0 = execute from Flash (1 wait state @48MHz), official-style
- * Set to 0 to compare code size / ISR cycles without RAM functions. */
+/* IRQ placement:
+ * BOARD_ISR_IN_RAM=1 (legacy full mode): every RAM_FN goes to SRAM (RAMCODE1).
+ * BOARD_ISR_IN_RAM=0 (hybrid mode, current): bulk RAM_FN runs from Flash, while
+ * RAM_HOT functions (current loop + SVM + angle interp + ADC ISR entry) still
+ * run from zero-wait SRAM. This fits alongside the 1KB snapshot buffer in 4KB. */
 #define BOARD_ISR_IN_RAM          (0)
 
 #if (BOARD_ISR_IN_RAM != 0)
@@ -30,13 +31,15 @@
 #define RAM_FN
 #endif
 
+#define RAM_HOT __attribute__((section("RAMCODE1")))
+
 /* 1=ISR 周期统计（TIM14 计时），0=关闭，省 ISR 时间 */
 #define BOARD_ISR_STATS_ENABLE    MOTOR_ISR_STATS_ENABLE
 
 /* ---- Parameter entry helpers (compile-time only, zero runtime cost) ----
  * s8Q7 / s16Q2..s16Q15: per-unit -> Qn counts (Q15 uses 32767, keep |x|<=1)
  * u16Deg / s16Deg: degrees -> 65536/rev angle counts
- * Q15_PU / PU16 / DEG_Q16 / DEG10: project aliases
+ * Q15_PU / PU16 / DEG10: project aliases
  * These use float constant expressions, so they cannot be used in #if.
  */
 #define s8Q7(x)     ((int8_t)(127.0f * (x)))
@@ -60,7 +63,6 @@
 /* Project aliases */
 #define Q15_PU(x)   s16Q15(x)
 #define PU16(x)     ((uint16_t)(65536.0f * (x)))
-#define DEG_Q16(x)  ((int32_t)(182.044444f * (x)))
 #define DEG10(x)    ((int16_t)(10.0f * (x)))
 
 /* ---- 物理量 -> ADC 计数（内部换算，用户不需要关心）----
@@ -86,12 +88,19 @@
 /* 1 = 1 ms software overcurrent backup, 0 = hardware COMP break only */
 #define BOARD_S1_SOFT_OC_ENABLE   MOTOR_SOFT_OC_ENABLE
 
-/* Stage3 current loop (Q15 gains ~ sealed CurKp/CurKi) */
-#define BOARD_PI_ID_KP            Q15_PU(MOTOR_CUR_KP_PU)   /* 3000 */
-#define BOARD_PI_ID_KI            Q15_PU(MOTOR_CUR_KI_PU)   /* 120 */
-#define BOARD_PI_IQ_KP            Q15_PU(MOTOR_CUR_KP_PU)   /* 3000 */
-#define BOARD_PI_IQ_KI            Q15_PU(MOTOR_CUR_KI_PU)   /* 120 */
-#define BOARD_PI_KC               Q15_PU(MOTOR_CUR_KC_PU)   /* 32734 */
+/* Stage3 current loop: physical PI (Kp = w_bw*L, Ki = w_bw*Rs) -> Q15 voltage per ADC count.
+   Fixed-point ISR: P = (KP_Q4*err)>>4; integrator in Q8-of-Q15 units, += KI_STEP_Q8*err per tick.
+   Compile-time float only; never used in #if. */
+#define BOARD_CUR_Q15_PER_V       (32768.0f * 1.7320508f / MOTOR_UDC_NOM_V)
+#define BOARD_CUR_KP_Q15_CNT      (6.2831853f * MOTOR_CUR_BW_HZ * (MOTOR_PHASE_L_MH * 0.001f) \
+                                   * BOARD_CUR_Q15_PER_V / MOTOR_CNT_PER_A)
+#define BOARD_CUR_KI_Q15_CNT_T    (6.2831853f * MOTOR_CUR_BW_HZ * MOTOR_PHASE_R_OHM \
+                                   * BOARD_CUR_Q15_PER_V / MOTOR_CNT_PER_A / \
+                                   ((float)BOARD_PWM_FREQ_KHZ * 1000.0f))
+#define BOARD_CUR_KP_Q4           ((int32_t)(BOARD_CUR_KP_Q15_CNT * 16.0f * MOTOR_CUR_PI_SCALE + 0.5f))
+#define BOARD_CUR_KI_STEP_Q8      ((int32_t)(BOARD_CUR_KI_Q15_CNT_T * 256.0f * MOTOR_CUR_PI_SCALE + 0.5f))
+#define BOARD_CUR_KC_Q8_GAIN      (256 / (1 << MOTOR_CUR_KC_SHIFT))
+#define BOARD_PI_KC               Q15_PU(MOTOR_CUR_KC_PU)   /* speed PI anti-windup */
 #define BOARD_IL_PCT_MAX          PU16(MOTOR_MOD_MAX_PU)    /* 52428, 80% Us */
 /* Q16 coefficient numerator: divide by measured Udc ADC counts at 1 ms.
    Voltage full scale is Udc/sqrt(3); current units are ADC counts. */
@@ -107,6 +116,8 @@
 #define BOARD_ISET_MIN_CNT        ((int16_t)MOTOR_A_TO_CNT(MOTOR_ISET_MIN_A))
 #define BOARD_ISET_MAX_CNT        ((int16_t)MOTOR_A_TO_CNT(MOTOR_ISET_MAX_A))
 #define BOARD_IQ_REF_DEFAULT      ((int16_t)MOTOR_IQ_DEFAULT_CNT)
+/* 校准模式 Iq 幅值（A -> ADC counts） */
+#define BOARD_CAL_IQ_CNT          ((int16_t)MOTOR_A_TO_CNT(MOTOR_CAL_IQ_A))
 #define BOARD_IQ_SIGN             (1)
 /* Field weaken OFF for tune (set FW_ID_MAX>0 to re-enable) */
 #define BOARD_FW_START_RPM        ((int16_t)2200)
@@ -133,8 +144,6 @@
 #define BOARD_S4_OL_SLEW_DIV      MOTOR_DTH_SLEW_DIV
 #define BOARD_S5_LOCK_HOLD_MS     MOTOR_LOCK_HOLD_MS
 #define BOARD_S5_OL_MIN_MS        MOTOR_OL_MIN_MS
-/* SVM theta=0 is V+W- = s_vec[2], not s_vec[0]. q -= 120deg so FOC=6-step. */
-#define BOARD_S3_SVM_Q_OFS        ((uint16_t)(-DEG_Q16(MOTOR_SVM_OFS_DEG)))
 
 /*
  * Speed loop: ref ramp + PI (signed, braking allowed) + Iq FF on drive side.
@@ -165,19 +174,22 @@
  * Hall phase advance (continuous, speed dependent).
  * Calibration:
  *   1) set hall_adv_deg10 = 0 in Watch, run a steady closed-loop point;
- *   2) adjust eang_ofs until g_il.ud_q15 ~ 0, repeat reverse, average;
+ *   2) adjust hall_compensation until g_il.ud_q15 ~ 0, repeat reverse, average;
  *   3) restore hall_adv_deg10 = 80 (8.0 deg), run 3000 rpm and trim
  *      hall_adv_deg10 until ud_q15 ~ 0 / current waveform is best.
  * Units: 0.1 deg; advance ramps linearly to this value at REF_RPM.
  */
-#define BOARD_HALL_ADV_DEG10_DEFAULT DEG10(MOTOR_HALL_ADV_DEG)   /* 8.0 deg */
-#define BOARD_HALL_ADV_DEG10_MAX     DEG10(MOTOR_HALL_ADV_MAX_DEG) /* 9.0 deg */
+#define BOARD_HALL_ADV_DEG10_DEFAULT DEG10(MOTOR_HALL_ADV_DEG)   /* 上电默认超前角 */
+/* 代码内硬限幅 30.0deg (300 x 0.1deg)，防止 Watch 误填过大；非用户调参宏 */
+#define BOARD_HALL_ADV_DEG10_MAX     ((int16_t)300)
 #define BOARD_HALL_ADV_REF_RPM       MOTOR_HALL_ADV_REF_RPM
 #define BOARD_HALL_ADV_LPF_SHIFT     MOTOR_HALL_ADV_LPF_SHIFT
+/* 1=use the learned per-sector Hall width for angle base + slope correction */
+#define BOARD_HALL_SECTOR_COMP_EN    MOTOR_HALL_SECTOR_COMP_EN
 
 #define BOARD_SYSCLK_HZ           (48000000u)
 #define BOARD_PWM_TIM_MHZ         (48u)
-/* 12k lim=4000 cycles — Flash exec fits with ~2500-cycle ISR */
+/* 16 kHz carrier budget = 3000 cycles @48MHz (ISR budget check in board_adc.c) */
 #define BOARD_PWM_FREQ_KHZ        MOTOR_PWM_KHZ
 #define BOARD_PWM_DEADTIME_US     MOTOR_DEADTIME_US
 #define BOARD_PWM_ADC_TRG_DELTA   MOTOR_ADC_TRG_DELTA
@@ -200,7 +212,7 @@
 /* I-f forced cmd; lock uses lower Hall threshold */
 #define BOARD_S5_OL_CMD_RPM       ((int16_t)MOTOR_OL_CMD_RPM)
 #define BOARD_S5_OL_HANDOFF_RPM   ((int16_t)MOTOR_HANDOFF_RPM)
-#define BOARD_S5_OL_DROP_RPM      ((int16_t)MOTOR_STALL_RPM)
+#define BOARD_IF_STALL_EXEMPT_MS  MOTOR_IF_STALL_EXEMPT_MS
 #define BOARD_S5_OL_LOCK_MS       MOTOR_LOCK_MS
 
 #define BOARD_COMP_OCP_ENABLE     (1)
@@ -221,11 +233,9 @@
 #endif
 #define BOARD_COMP_OCP_INP        (COMP2_InputPlus_PA1)
 
-#define BOARD_UART_ENABLE         (0)
-/* 1 = 20 Hz CSV telemetry, 0 = no periodic print (init text still once) */
-#define BOARD_UART_PRINT_ENABLE   (0)
+/* UART debug printing removed for normal FOC (use jlinkscope). UART1 macros below
+   are only used by the optional MOTOR_HALL_UART_ONLY hand-turn learn mode. */
 #define BOARD_UART_BAUD           (115200u)
-#define BOARD_UART_PERIOD_MS      (50u)
 #define BOARD_ISR_CYC_LIMIT \
   ((uint32_t)(BOARD_SYSCLK_HZ / ((uint32_t)BOARD_PWM_FREQ_KHZ * 1000u)))
 #define BOARD_UART_GPIO           (GPIOB)

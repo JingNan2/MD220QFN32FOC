@@ -20,3 +20,17 @@ Thumbs.db
 *.tmp
 .vscode/
 .idea/
+
+# Local backups, agent memory & scratch
+backup_*/
+PC_Tools/backup_*
+.workbuddy/
+.screenshots/
+
+# Python cache & local runtime / waveform artifacts
+__pycache__/
+*.pyc
+PC_Tools/jlink_scope/.web_endpoint.json
+PC_Tools/jlink_scope/*.csv
+PC_Tools/jlink_scope/*.miora
+PC_Tools/jlink_scope/snap_verify_paths.json

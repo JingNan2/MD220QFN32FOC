@@ -1,0 +1,1367 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JLinkScope Web - 非侵入式 J-Link 实时示波器</title>
+<link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+<script src="/static/vendor/uPlot.iife.min.js"></script>
+<style>
+  :root {
+    --bg: #0e141b; --panel: #16202b; --panel2: #1b2836; --border: #283849;
+    --txt: #e6edf3; --muted: #90a1b5; --accent: #4da3ff; --green: #2ecc71;
+    --red: #ff5c5c; --amber: #ffb84d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--txt); font-size: 13px; }
+  button { cursor: pointer; background: var(--panel2); color: var(--txt); border: 1px solid var(--border); border-radius: 5px; padding: 5px 10px; font-size: 12px; transition: background .12s; }
+  button:hover { background: #25364a; }
+  button.primary { background: #1d5fa8; border-color: #2f7bd1; }
+  button.primary:hover { background: #2672c7; }
+  button.danger { background: #6e2525; border-color: #9b3535; }
+  button.warn { background: #5a4315; border-color: #8c6a24; color: #ffd48a; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input, select { background: #0f1720; color: var(--txt); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; font-size: 12px; }
+  input:focus, select:focus { outline: 1px solid var(--accent); }
+
+  /* Header */
+  .topbar { background: var(--panel); border-bottom: 1px solid var(--border); padding: 8px 12px; }
+  .top-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .brand { font-size: 17px; font-weight: 700; letter-spacing: .3px; }
+  .brand small { font-size: 12px; font-weight: 400; color: var(--muted); margin-left: 8px; }
+  .conn-pill { padding: 3px 10px; border-radius: 12px; font-weight: 600; font-size: 12px; background: #2a3441; color: #aaa; }
+  .conn-pill.ok { background: rgba(46,204,113,.15); color: var(--green); }
+  .conn-pill.err { background: rgba(255,92,92,.15); color: var(--red); }
+
+  /* AI AUTO switch */
+  .ai-box { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: 8px; background: #101820; border: 1px solid var(--border); }
+  .ai-box.on { border-color: #ff6b6b; box-shadow: 0 0 12px rgba(255,92,92,.18); background: rgba(255,92,92,.07); }
+  .switch { position: relative; display: inline-block; width: 44px; height: 23px; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; cursor: pointer; inset: 0; background: #39495c; transition: .2s; border-radius: 23px; }
+  .slider:before { position: absolute; content: ""; height: 17px; width: 17px; left: 3px; bottom: 3px; background: #fff; transition: .2s; border-radius: 50%; }
+  .switch input:checked + .slider { background: #ff4d4d; }
+  .switch input:checked + .slider:before { transform: translateX(21px); }
+  .ai-title { font-weight: 700; color: #ff7b7b; font-size: 13px; }
+  .ai-sub { font-size: 11px; color: var(--muted); }
+  .ai-ticker { flex: 1 1 280px; min-width: 200px; color: #8fd3ff; font-size: 12px; background: #101820; border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .form-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
+  .muted { color: var(--muted); }
+
+  /* Layout */
+  .view-tools { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; background: #101820; border: 1px solid var(--border); border-radius: 6px; padding: 3px 7px; }
+  .view-tools button { padding: 2px 7px; font-size: 11px; }
+  #viewBadge { background: #1d3a5f; color: #9fd0ff; font-weight: 700; }
+  .side-hidden { display: none !important; }
+  #multiGrid { flex: 1; min-height: 0; padding: 6px 10px 10px 10px; gap: 6px; }
+  .mg-cell { border: 1px solid var(--border); border-radius: 7px; overflow: hidden; background: #0e141b; min-height: 0; display: flex; flex-direction: column; }
+  .mg-cell iframe { width: 100%; height: 100%; border: 0; flex: 1; }
+  body.embedded .topbar { padding: 4px 8px; }
+  body.embedded #aiTicker { display: none; }
+  body.embedded .form-row.axf-row { display: none; }
+  body.embedded .brand small { display: none; }
+  body.embedded #gridBtns { display: none !important; }
+  body.embedded .kpis { padding: 4px 6px 2px 6px; gap: 5px; }
+  body.embedded .kpi { min-height: 52px; padding: 2px 8px 3px 8px; }
+  body.embedded .kpi .k-val { font-size: 14px; }
+  body.embedded #btnPopOut { display: inline-block !important; }
+
+  .layout { display: flex; height: calc(100vh - 116px); min-height: 500px; }
+  .sidebar { width: 348px; min-width: 348px; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--border); padding: 8px; }
+  .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+  .card-sec { background: var(--panel2); border: 1px solid var(--border); border-radius: 7px; padding: 8px; margin-bottom: 8px; }
+  .sec-h { font-weight: 700; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; color: #cfe2ff; }
+  .ch-row { display: grid; grid-template-columns: 10px 1fr 44px 58px 52px 36px 22px; gap: 4px; align-items: center; padding: 3px 0; border-bottom: 1px dashed #233040; font-size: 11px; }
+  .ch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, monospace; }
+  .ch-row input, .ch-row select { width: 100%; padding: 2px 3px; font-size: 11px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; }
+  .sym-list { max-height: 165px; overflow-y: auto; border: 1px solid var(--border); border-radius: 4px; background: #101820; margin-top: 5px; }
+  .sym-item { padding: 3px 6px; display: flex; justify-content: space-between; cursor: pointer; font-family: Consolas, monospace; font-size: 11.5px; border-bottom: 1px solid #182330; }
+  .sym-item:hover { background: #223247; }
+  .sym-type { color: var(--muted); font-size: 10.5px; margin-left: 6px; }
+  .preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .hint { font-size: 11px; color: var(--muted); line-height: 1.5; margin-top: 4px; }
+  .btn-row { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 5px; }
+
+  /* KPI strip */
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 8px 10px 4px 10px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 7px; padding: 5px 12px 7px 12px; min-height: 76px; }
+  .kpi .k-label { font-size: 11px; color: var(--muted); }
+  .kpi .k-val { font-size: 19px; font-weight: 700; font-family: Consolas, "Microsoft YaHei UI", monospace; margin-top: 2px; line-height: 1.25; }
+  .kpi .k-sub { font-size: 11px; color: var(--muted); font-family: Consolas, monospace; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Plots */
+  #banner { margin: 4px 10px 0 10px; padding: 6px 10px; border-radius: 6px; background: rgba(255,184,77,.13); border: 1px solid #8c6a24; color: #ffd48a; display: none; }
+  #plots { flex: 1; overflow-y: auto; padding: 6px 10px 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+  .plot-card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .plot-head { display: flex; align-items: center; justify-content: space-between; padding: 4px 10px; background: #192430; border-bottom: 1px solid var(--border); font-size: 12px; }
+  .plot-title { font-weight: 600; color: #dbe8f8; }
+  .plot-body { width: 100%; }
+  .uplot, .uplot * { box-sizing: border-box; }
+  .plot-legend { display: flex; flex-wrap: wrap; gap: 12px; padding: 3px 12px 0 12px; font-size: 11.5px; font-family: Consolas, "Microsoft YaHei UI", monospace; color: #cfdbe8; }
+  .lg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .lg-bar { display: inline-block; width: 14px; height: 3px; border-radius: 2px; }
+  .empty-state { margin: 50px auto; text-align: center; color: var(--muted); line-height: 2; }
+  .toast { position: fixed; bottom: 16px; right: 18px; background: #233247; border: 1px solid #3f5878; padding: 9px 14px; border-radius: 6px; max-width: 440px; z-index: 99; display: none; box-shadow: 0 4px 18px rgba(0,0,0,.4); }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: #243244; color: #b8c7da; }
+  /* Zoom controls */
+  .zoom-group { display: flex; align-items: center; gap: 4px; margin-left: auto; background: #101820; border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; }
+  .zoom-group button { padding: 2px 8px; font-size: 12px; }
+  .zoom-group #zoomPct { min-width: 48px; text-align: center; font-family: Consolas, monospace; font-size: 12px; font-weight: 700; color: #8fd3ff; cursor: pointer; }
+
+  /* Column splitter (sidebar <-> plots) */
+  .col-splitter { width: 7px; flex: 0 0 7px; cursor: col-resize; background: #101820; border-right: 1px solid var(--border); position: relative; z-index: 5; display: flex; align-items: center; justify-content: center; transition: background .12s; }
+  .col-splitter:hover, .col-splitter.dragging { background: #2b5b8f; }
+  .col-splitter::after { content: ""; width: 2px; height: 34px; border-left: 1px dashed #6b829c; border-right: 1px dashed #6b829c; }
+
+  /* Plot bottom border resize handle */
+  .plot-resize { position: relative; height: 9px; cursor: ns-resize; background: #131c26; border-top: 1px solid var(--border); display: flex; align-items: center; justify-content: center; transition: background .12s; user-select: none; touch-action: none; }
+  .plot-resize::before { content: ""; position: absolute; left: 0; right: 0; top: -5px; bottom: -2px; }
+  .plot-card:hover .plot-resize { background: #1d2f44; border-top-color: #3b6ea8; }
+  .plot-resize:hover, .plot-resize.dragging { background: #25538a; border-top-color: #4da3ff; }
+  .plot-resize span { display: block; width: 44px; height: 4px; border-top: 1px solid #6b829c; border-bottom: 1px solid #6b829c; pointer-events: none; }
+  body.ui-dragging { user-select: none !important; }
+  body.ui-dragging iframe { pointer-events: none; }
+
+  @media (max-width: 1000px) { .layout { flex-direction: column; height: auto; } .sidebar { width: 100%; min-width: 0; } .col-splitter { display: none; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="top-row">
+    <div class="brand">JLinkScope Web <small>非侵入式 J-Link 实时示波器</small></div>
+    <span id="connPill" class="conn-pill">● 未连接</span>
+    <div id="aiBox" class="ai-box" title="开启后允许 AI 自动连接 J-Link、摆放变量波形、写入转速/启停变量；关闭后 AI 只能观测不能写电机">
+      <label class="switch"><input type="checkbox" id="aiSwitch"><span class="slider"></span></label>
+      <div>
+        <div class="ai-title">AI AUTO 调试</div>
+        <div class="ai-sub" id="aiSub">未开启（禁止 AI 写电机）</div>
+      </div>
+    </div>
+    <div class="ai-ticker" id="aiTicker" title="AI 最近在本界面的操作记录">AI 最近操作：加载中...</div>
+    <span id="readonlyBadge" class="badge" style="display:none">局域网只读</span>
+    <div class="view-tools" title="多开子示波器：每个子窗口有独立变量与子图，可拖到其他显示器；也可本页拼盘或把网页缩小平铺">
+      <span class="badge" id="viewBadge">主视图</span>
+      <button onclick="openChildWindow()" title="弹出新的独立示波器窗口（默认复制当前波形布局，可拖到副屏）">＋ 新窗口</button>
+      <span id="gridBtns" style="display:inline-flex;align-items:center;gap:4px">
+        <span class="muted" style="font-size:11px">拼盘</span>
+        <button data-gm="0" class="primary" onclick="setGridMode(0)">单页</button>
+        <button data-gm="2" onclick="setGridMode(2)">2格</button>
+        <button data-gm="4" onclick="setGridMode(4)">4格</button>
+      </span>
+    </div>
+    <div class="zoom-group" title="界面缩放：也可按 Ctrl+滚轮，或快捷键 Ctrl + + / - / 0">
+      <button onclick="toggleViewHold()" id="btnHold" title="只冻结本窗口画面滚动，不影响其他窗口采样">冻结画面</button>
+      <button onclick="toggleSidebar()" title="显示 / 隐藏左侧控制栏（小窗口平铺时给波形腾出宽度）">☰ 侧栏</button>
+      <button id="btnPopOut" style="display:none" onclick="popOutView()" title="把本子示波器弹成独立大窗口（方便移到副屏）">弹出窗口</button>
+      <span class="muted" style="font-size:11px">缩放</span>
+      <button onclick="zoomBy(-0.1)" title="缩小界面 (Ctrl -)">－</button>
+      <span id="zoomPct" onclick="applyZoom(1)" title="点击恢复 100%">100%</span>
+      <button onclick="zoomBy(0.1)" title="放大界面 (Ctrl +)">＋</button>
+      <button onclick="resetHeights()" title="所有子图恢复默认高度" style="font-size:11px">默认高度</button>
+      <button id="btnFull" onclick="toggleFullScreen()" title="全屏显示示波器 (Esc 退出)" style="font-size:11px">全屏</button>
+    </div>
+  </div>
+  <div class="form-row axf-row">
+    <span class="muted">AXF:</span>
+    <input id="axfPath" style="width:340px" placeholder="HallFOC_MD220.axf 路径">
+    <button onclick="loadAxf()">载入符号</button>
+    <span class="muted" id="symCount">符号: -</span>
+    <span class="muted" style="margin-left:8px">器件:</span><input id="devName" value="Cortex-M0" style="width:85px">
+    <span class="muted">SWD kHz:</span>
+    <select id="swdKhz"><option>4000</option><option selected>8000</option><option>12000</option></select>
+    <button id="btnConn" class="primary" onclick="toggleConn()">连接 J-Link</button>
+    <span class="muted" style="margin-left:10px" id="lanHint"></span>
+  </div>
+</div>
+
+<div class="layout">
+  <div class="sidebar">
+    <div class="card-sec">
+      <div class="sec-h"><span>1. 变量与通道</span><span class="muted" style="font-weight:400;font-size:11px">组 1~6 = 子图</span></div>
+      <div class="form-row" style="margin-top:0">
+        <input id="symQ" placeholder="搜索符号，如 speed / iq / udc" style="flex:1" oninput="onSymSearch()">
+        <select id="addGroup" title="添加变量到哪个子图"><option value="1">组1</option><option value="2">组2</option><option value="3">组3</option><option value="4">组4</option><option value="5">组5</option><option value="6">组6</option></select>
+      </div>
+      <div id="symList" class="sym-list"><div class="hint" style="padding:6px">输入关键字筛选 .axf 中的标量变量</div></div>
+      <div class="preset-grid" id="presetBtns" style="margin-top:6px"></div>
+      <div class="btn-row">
+        <button onclick="applyPresetByName('启动/切换观测')">启动切换组</button>
+        <button onclick="autoFour()">标准四图布局</button>
+      </div>
+      <div id="chList" style="margin-top:6px"></div>
+      <div class="btn-row">
+        <button onclick="clearCh()">清空通道</button>
+        <button onclick="addPresetOrKeep()">恢复默认布局</button>
+      </div>
+    </div>
+
+    <div class="card-sec">
+      <div class="sec-h"><span>2. 采样与显示</span></div>
+      <div class="form-row" style="margin-top:0; gap:4px; flex-wrap:nowrap">
+        <span class="muted">率:</span>
+        <select id="rateSel" style="width:58px"><option value="0">自动</option><option value="1000">1000</option><option value="800">800</option><option value="500">500</option><option value="250">250</option><option value="100">100</option></select>
+        <span class="muted">窗s:</span>
+        <select id="winSel" style="width:62px" onchange="setWin(this.value)">
+          <option value="0.2">0.2</option><option value="0.5">0.5</option><option value="1">1</option><option value="2">2</option><option value="5">5</option><option value="10">10</option><option value="30">30</option><option value="60">60</option>
+        </select>
+        <select id="dispSel" style="width:86px" onchange="setDisp(this.value)"><option>分组显示</option><option>全部叠加</option></select>
+      </div>
+      <div class="btn-row">
+        <button id="btnStart" class="primary" style="flex:1" onclick="startSample()">▶ 开始采样</button>
+        <button id="btnStop" style="flex:1" onclick="stopSample()">■ 停止</button>
+      </div>
+      <div class="btn-row">
+        <button onclick="uiCmd('clear_wave')">清空波形</button>
+        <a id="exportCsvLink" href="/api/export.csv" download><button type="button">导出 CSV</button></a>
+        <button onclick="uiCmd('set_ai_auto', {enabled: !aiAuto}).then(refreshState)">切换 AI 开关</button>
+      </div>
+      <div class="hint" id="sampleStat">采样状态：未采样</div>
+    </div>
+
+    <div class="card-sec">
+      <div class="sec-h"><span>3. 电机控制（SWD 直写）</span></div>
+      <div class="form-row" style="margin-top:0">
+        <span class="muted">spd_ref:</span><input id="spdIn" value="1600" style="width:80px">
+        <button onclick="writeMotor('spd_ref', Number(document.getElementById('spdIn').value))">写入转速</button>
+        <button onclick="writeMotor('run_req', 1)" class="primary">启动</button>
+        <button onclick="writeMotor('run_req', 0)" class="danger">停机</button>
+      </div>
+      <div class="btn-row">
+        <button onclick="quickSpd(500)">500rpm</button>
+        <button onclick="quickSpd(1000)">1000rpm</button>
+        <button onclick="quickSpd(1600)">1600rpm</button>
+        <button onclick="quickSpd(2000)">2000rpm</button>
+        <button class="warn" title="注意：25V母线下约2800rpm存在调制电压天花板，冲3000易触发失步与母线泵升！" onclick="quickSpd(3000)">3000⚠</button>
+      </div>
+      <div class="form-row">
+        <input id="rawVar" list="rawVarList" placeholder="任意变量名写入" style="flex:1">
+        <datalist id="rawVarList"></datalist>
+        <input id="rawVal" placeholder="数值" style="width:68px">
+        <button onclick="writeRaw()">写入</button>
+      </div>
+      <div class="hint" id="motorInfo">电机状态：未读取</div>
+    </div>
+
+    <div class="card-sec">
+      <div class="sec-h"><span>4. 触发捕获</span></div>
+      <div class="form-row" style="margin-top:0">
+        <span class="muted">源:</span><select id="trigSrc" style="width:120px"></select>
+        <select id="trigMode"><option value="rising">上升沿</option><option value="falling">下降沿</option><option value="above">高于</option><option value="below">低于</option></select>
+        <input id="trigLvl" value="50" style="width:60px" title="阈值(原始值)">
+      </div>
+      <div class="form-row">
+        <span class="muted">窗口s:</span><input id="trigWin" value="2" style="width:50px">
+        <span class="muted">预触发%:</span><input id="trigPre" value="30" style="width:48px">
+        <label class="muted"><input type="checkbox" id="trigRearm">重复</label>
+        <button class="primary" onclick="armTrig()">布防并采样</button>
+      </div>
+      <div class="hint" id="trigInfo">触发：未布防。触发后自动冻结整段捕获波形。</div>
+    </div>
+
+    <div class="card-sec" id="snapCard">
+      <div class="sec-h"><span>5. 16kHz 固件快照（零混叠）</span></div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-bottom:5px">
+        <select id="snapS0"></select><select id="snapS1"></select>
+        <select id="snapS2"></select><select id="snapS3"></select>
+      </div>
+      <div class="form-row">
+        <span class="muted">步长:</span>
+        <select id="snapDecim" style="flex:1" onchange="updateSnapSpanHint()">
+          <option value="1">16kHz (62.5µs, 8ms窗)</option>
+          <option value="2">8kHz (125µs, 16ms窗)</option>
+          <option value="4">4kHz (250µs, 32ms窗)</option>
+          <option value="8">2kHz (500µs, 64ms窗)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <select id="snapMode" style="flex:1" onchange="updateSnapTrigVis()">
+          <option value="auto">立即/自动抓取</option>
+          <option value="rising">上升沿触发</option>
+          <option value="falling">下降沿触发</option>
+          <option value="above">高于阈值触发</option>
+          <option value="below">低于阈值触发</option>
+        </select>
+        <input id="snapLvl" value="0" style="width:54px" title="触发阈值（按触发通道物理单位，如电流填 A、电压 q15 填码值）">
+      </div>
+      <div class="form-row">
+        <span class="muted">预触发</span><input id="snapPre" value="32" style="width:44px" title="触发前保留的点数（0~127，默认32即1/4预触发）">
+        <span class="muted">通道</span><select id="snapTrigCh" style="width:46px"><option value="0">1</option><option value="1">2</option><option value="2">3</option><option value="3">4</option></select>
+        <select id="snapLayout" style="flex:1"><option value="separate">四图分组</option><option value="overlay">叠加一图</option></select>
+      </div>
+      <div class="btn-row">
+        <button id="btnSnapGo" class="primary" style="flex:1" onclick="doSnapCapture()">⚡ 抓取 16kHz 快照</button>
+        <button onclick="backLive()" title="退出快照/回放视图，恢复之前的实时波形">返回实时</button>
+      </div>
+      <div class="hint" id="snapInfo">ADC中断同步采 4×128 点（1KB）；橙色虚线为触发时刻 t=0。</div>
+    </div>
+
+    <div class="card-sec">
+      <div class="sec-h"><span>6. CSV 回放</span></div>
+      <div class="form-row" style="margin-top:0">
+        <input id="replayPath" placeholder="CSV 路径" style="flex:1">
+        <button onclick="doReplay()">回放</button>
+        <button onclick="backLive()">返回实时</button>
+      </div>
+      <div class="hint">点击加载已抓故障波形（纯离线，不动电机）：</div>
+      <div class="btn-row" id="csvChips"></div>
+    </div>
+  </div>
+
+  <div class="col-splitter" id="colSplitter" title="左右拖动调整侧栏宽度（示波器区随之伸缩）· 双击恢复默认 348px"></div>
+
+  <div class="main">
+    <div class="kpis">
+      <div class="kpi"><div class="k-label">实际转速 speed_fb</div><div class="k-val" id="kRpm">--</div><div class="k-sub" id="kRpmSub">rpm</div></div>
+      <div class="kpi"><div class="k-label">母线电压 Udc</div><div class="k-val" id="kUdc">--</div><div class="k-sub">V（阈值见电机参数）</div></div>
+      <div class="kpi"><div class="k-label">运行状态</div><div class="k-val" id="kRun" style="font-size:17px">run=? moe=?</div><div class="k-sub" id="kLock">spd_ref=?</div></div>
+      <div class="kpi"><div class="k-label">保护 / 故障</div><div class="k-val" id="kFault" style="font-size:17px">fault=?</div><div class="k-sub" id="kFaultSub">stop=? flags=?（0x40=OVP, 0x08=丢霍尔, 0x80=欠压）</div></div>
+    </div>
+    <div id="banner"></div>
+    <div id="plots"><div class="empty-state">正在加载示波器…</div></div>
+    <div id="multiGrid" style="display:none"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const URL_QS = new URLSearchParams(location.search);
+const VIEW_ID = (URL_QS.get('view') || 'main').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'main';
+const IS_EMBED = URL_QS.get('embed') === '1';
+const STG = VIEW_ID === 'main' ? '' : ':' + VIEW_ID;
+if (IS_EMBED) document.body.classList.add('embedded');
+document.title = VIEW_ID === 'main' ? 'JLinkScope Web - 实时示波器' : ('JLinkScope 子示波器 [' + VIEW_ID + ']');
+
+let state = null, channels = [], groupTitles = {}, presets = [];
+let winS = 2.0, dispMode = "分组显示", aiAuto = false, isLocal = true;
+let layoutSig = "";
+let plots = new Map();  // key "g:<n>" -> {u, sig, card, body, lockY}
+let localT = [], localV = {}, localEpoch = -1, lastSeq = 0;
+let motorConfirmed = false;
+let symTimer = null;
+let inReplayDraw = false;
+// 界面/子图尺寸记忆（按视图 ID 隔离，多窗口互不覆盖）
+let plotHeights = {};
+try { plotHeights = JSON.parse(localStorage.getItem('plotHeights' + STG) || '{}') || {}; } catch (e) {}
+let uiZoom = parseFloat(localStorage.getItem('uiZoom' + STG) || '1') || 1;
+let viewHold = false, sideVisible = !IS_EMBED, gridMode = 0;
+const WIN_STEPS = [0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
+
+function toast(msg, bad) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.borderColor = bad ? '#ff5c5c' : '#3f5878';
+  t.style.display = 'block';
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => t.style.display = 'none', 3800);
+}
+
+async function req(url, method='GET', body=null) {
+  const opt = {method, headers: {'Content-Type': 'application/json'}};
+  if (body !== null) opt.body = JSON.stringify(body);
+  const r = await fetch(url, opt);
+  return await r.json();
+}
+
+async function uiCmd(cmd, args={}) {
+  const bodyArgs = Object.assign({}, args || {});
+  if (!bodyArgs.view_id) bodyArgs.view_id = VIEW_ID;
+  const r = await req('/api/ui', 'POST', {cmd, args: bodyArgs});
+  if (!r.ok) toast(r.error || '操作失败', true);
+  return r;
+}
+
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function shortName(n) { return n.replace(/^g_(spd|il|board)\./, m => ({'g_spd.':'spd.','g_il.':'il.','g_board.':'brd.'}[m])).replace(/^snap\d*\./, ''); }
+
+async function refreshState() {
+  try {
+    const r = await req('/api/state?view=' + encodeURIComponent(VIEW_ID));
+    if (!r.ok) return;
+    const d = r.result;
+    state = d;
+    const vb = document.getElementById('viewBadge');
+    if (vb) vb.textContent = VIEW_ID === 'main' ? '主视图' : ('子视图 ' + VIEW_ID);
+    const elink = document.getElementById('exportCsvLink');
+    if (elink) elink.href = '/api/export.csv?view=' + encodeURIComponent(VIEW_ID);
+    presets = d.presets || [];
+    aiAuto = d.ai_auto;
+    isLocal = d.is_local !== false;
+    winS = parseFloat(d.window_s) || 2.0;
+    dispMode = d.disp_mode || '分组显示';
+    channels = d.channels || [];
+    groupTitles = d.group_titles || {};
+
+    // header
+    const cp = document.getElementById('connPill');
+    cp.className = 'conn-pill' + (d.connected ? ' ok' : (d.error ? ' err' : ''));
+    cp.textContent = d.connected ? ('● 已连接 SN ' + (d.sn || '')) : '● 未连接';
+    document.getElementById('btnConn').textContent = d.connected ? '断开 J-Link' : '连接 J-Link';
+    document.getElementById('aiSwitch').checked = aiAuto;
+    document.getElementById('aiBox').className = 'ai-box' + (aiAuto ? ' on' : '');
+    document.getElementById('aiSub').textContent = aiAuto ? '已开启（允许 AI 写电机）' : '未开启（禁止 AI 写电机）';
+    document.getElementById('aiTicker').textContent = 'AI 最近操作：' + (d.last_ai_action || '无');
+    document.getElementById('symCount').textContent = '符号: ' + (d.n_symbols || 0);
+    document.getElementById('axfPath').value = d.axf || '';
+    (function(){ const s = document.getElementById('winSel'); const o = Array.from(s.options).find(x => Math.abs(parseFloat(x.value) - winS) < 1e-6); if (o) s.value = o.value; })();
+    document.getElementById('dispSel').value = dispMode;
+    document.getElementById('btnStart').disabled = d.sampling || !isLocal;
+    document.getElementById('btnStop').disabled = !d.sampling || !isLocal;
+    document.getElementById('sampleStat').textContent = d.sampling
+      ? `采样中：实测 ${d.rate_actual} Hz（设定 ${d.rate_set} Hz） | 累计 ${d.count} 点 | 超拍 ${d.overruns}`
+      : `未采样${d.frozen ? '（捕获冻结中）' : ''}`;
+    document.getElementById('trigInfo').textContent = d.frozen ? d.frozen_note : ('触发状态：' + (d.trig_state || '未布防'));
+    if (d.lan_enabled) {
+      document.getElementById('lanHint').textContent = '局域网只读地址: ' + d.lan_ips.map(ip => `http://${ip}:${d.port}`).join('  ');
+    }
+    document.getElementById('readonlyBadge').style.display = isLocal ? 'none' : '';
+
+    const b = document.getElementById('banner');
+    if (d.mode === 'replay') {
+      b.style.display = 'block';
+      const isSnap = (d.replay_note || '').indexOf('固件快照') >= 0;
+      b.innerHTML = (isSnap ? '⚡ 正在查看 16kHz 固件同步快照：' : '正在回放离线 CSV：') + esc(d.replay_note) + ' <button style="margin-left:10px" onclick="backLive()">返回实时</button>';
+    } else if (d.frozen) {
+      b.style.display = 'block';
+      b.innerHTML = esc(d.frozen_note) + ' <button style="margin-left:10px" onclick="uiCmd(\'start\')">继续实时采样</button>';
+    } else {
+      b.style.display = 'none';
+    }
+
+    // presets & channel list & plot layout
+    renderPresetButtons();
+    renderChannelRows();
+    syncTrigOptions();
+    rebuildPlots();
+    syncSnapPanel(d);
+    if (d.mode === 'replay') drawReplay();
+  } catch (e) { console.error(e); }
+}
+
+async function pollMotor() {
+  try {
+    const r = await req('/api/motor');
+    if (r.ok && r.result) {
+      const m = r.result;
+      if (!m.connected) {
+        document.getElementById('kRpm').textContent = '--';
+        document.getElementById('kUdc').textContent = '--';
+        document.getElementById('kRun').textContent = '未连接';
+        document.getElementById('motorInfo').textContent = '电机状态：J-Link 未连接';
+        return;
+      }
+      const rpm = m['g_spd.speed_fb_rpm'];
+      const udc = m['g_board.udc_raw'];
+      document.getElementById('kRpm').textContent = rpm !== undefined ? rpm : '--';
+      document.getElementById('kUdc').textContent = udc !== undefined ? (udc / 136.5).toFixed(2) : '--';
+      document.getElementById('kUdc').style.color = (udc / 136.5) > 27.5 ? '#ff5c5c' : '';
+      document.getElementById('kRun').textContent = `run=${m.run_req ?? '?'} moe=${m['g_board.moe_on'] ?? '?'}`;
+      document.getElementById('kLock').textContent = `spd_ref=${m.spd_ref ?? '?'}`;
+      document.getElementById('kFault').textContent = `fault=${m.fault_code ?? '?'}  stop=${m.stop_reason ?? '?'}`;
+      const ff = m.fault_flags || 0;
+      document.getElementById('kFault').style.color = (m.fault_code || (ff & 0x40) || m.stop_reason) ? '#ff5c5c' : '#e6edf3';
+      document.getElementById('kFaultSub').textContent = `flags=${ff} (0x${Number(ff).toString(16).toUpperCase()})  udc_fault=${m.udc_fault ?? 0}`;
+      document.getElementById('motorInfo').textContent = `spd_ref=${m.spd_ref ?? '?'}  run_req=${m.run_req ?? '?'}  moe=${m['g_board.moe_on'] ?? '?'}  rpm=${rpm ?? '?'}  fault=${m.fault_code ?? '?'}`;
+      if (document.activeElement !== document.getElementById('spdIn') && m.spd_ref !== undefined) {
+        document.getElementById('spdIn').value = m.spd_ref;
+      }
+    }
+  } catch (e) {}
+}
+
+// ---------------- Plot management ----------------
+function groupKey(g) { return dispMode === '全部叠加' ? 1 : g; }
+
+function computeGroups() {
+  const map = new Map();
+  for (const c of channels) {
+    const g = groupKey(c.group);
+    if (!map.has(g)) map.set(g, []);
+    map.get(g).push(c);
+  }
+  return [...map.entries()].sort((a, b) => a[0] - b[0]);
+}
+
+function groupSig(g, chs) {
+  return g + '|' + chs.map(c => `${c.name}:${c.scale}:${c.offset}:${c.color}`).join(',');
+}
+
+function rebuildPlots() {
+  const root = document.getElementById('plots');
+  const groups = computeGroups();
+  const wantKeys = new Set(groups.map(([g]) => 'g:' + g));
+  // remove stale
+  for (const [k, p] of plots.entries()) {
+    if (!wantKeys.has(k)) {
+      if (p.ro) p.ro.disconnect();
+      p.u.destroy();
+      p.card.remove();
+      plots.delete(k);
+    }
+  }
+  if (!groups.length) {
+    if (!root.querySelector('.empty-state')) root.innerHTML = '<div class="empty-state">还没有观测变量。<br>可在左侧搜索添加变量、点预设按钮，或告诉我（AI）你想看什么波形——勾选顶栏「AI AUTO 调试」后我会直接在这里摆好。</div>';
+    return;
+  }
+  const es = root.querySelector('.empty-state');
+  if (es) es.remove();
+
+  for (const [g, chs] of groups) {
+    const key = 'g:' + g;
+    const sig = groupSig(g, chs);
+    let p = plots.get(key);
+    if (!p || p.sig !== sig) {
+      if (p) {
+        const oldCard = p.card;
+        if (p.ro) p.ro.disconnect();
+        p.u.destroy();
+        const idxInDom = [...root.children].indexOf(oldCard);
+        oldCard.remove();
+        p = null;
+      }
+      const card = document.createElement('div');
+      card.className = 'plot-card';
+      const titleTxt = groupTitles[String(g)] || defaultGroupTitle(g, chs);
+      card.innerHTML = `<div class="plot-head"><span class="plot-title" title="双击编辑子图标题">${esc(titleTxt)}</span>
+        <div><span class="muted" style="margin-right:8px">滚轮缩时间 / 框选缩放 / 双击复原 · 拖下边框改高度</span><button style="padding:2px 7px;font-size:11px" class="autoYBtn">自动Y跟随</button></div></div>
+        <div class="plot-legend"></div>
+        <div class="plot-body"></div>
+        <div class="plot-resize" title="按住上下拖动拉伸子图高度（也可拖动卡片下边框）· 双击恢复默认高度"><span></span></div>`;
+      root.appendChild(card);
+      const body = card.querySelector('.plot-body');
+      const series = [{label: 't (s)'}];
+      for (const c of chs) {
+        series.push({label: `${shortName(c.name)}${c.unit ? ' [' + c.unit + ']' : ''}`, stroke: c.color, width: 1.5, points: {show: false}});
+      }
+      const defH = defaultPlotH(groups.length);
+      const savedH = Number(plotHeights[String(g)]);
+      const plotH = (savedH >= 100 && savedH <= 1400) ? savedH : defH;
+      const opts = {
+        width: Math.max(300, body.clientWidth || 800),
+        height: plotH,
+        series,
+        scales: {x: {time: false}},
+        legend: {show: false},
+        axes: [
+          {size: 30, stroke: '#90a1b5', grid: {stroke: '#223040', width: 1}, ticks: {stroke: '#223040'}},
+          {size: 52, stroke: '#90a1b5', grid: {stroke: '#223040', width: 1}, ticks: {stroke: '#223040'}}
+        ],
+        cursor: {show: true, x: true, y: false, drag: {x: true, y: false, setScale: true}},
+        hooks: { draw: [function(u) {
+          if (!state || state.mode !== 'replay' || (state.replay_note || '').indexOf('固件快照') < 0) return;
+          if (!isFinite(0) || 0 < (u.scales.x.min || 0) || 0 > (u.scales.x.max || 0)) return;
+          const x = u.valToPos(0, 'x', true);
+          if (!isFinite(x)) return;
+          const ctx = u.ctx;
+          ctx.save();
+          ctx.strokeStyle = '#ffb84d'; ctx.lineWidth = 1.2; ctx.setLineDash([4, 4]);
+          ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, u.bbox.top); ctx.lineTo(Math.round(x) + 0.5, u.bbox.top + u.bbox.height); ctx.stroke();
+          ctx.restore();
+        }] }
+      };
+      const u = new uPlot(opts, series.map(() => []), body);
+      p = {u, sig, card, body, autoY: true, ro: null, h: plotH, defH};
+      plots.set(key, p);
+      let t0 = 0, x0 = 0;
+      body.addEventListener('mousedown', e => { t0 = Date.now(); x0 = e.clientX; });
+      body.addEventListener('mouseup', e => {
+        if (Math.abs(e.clientX - x0) > 5 && Date.now() - t0 < 3000) p.autoY = false;
+      });
+      body.addEventListener('dblclick', () => resetPlotView(p));
+      card.querySelector('.autoYBtn').onclick = () => resetPlotView(p);
+      attachPlotResize(p, String(g), groups.length);
+      card.querySelector('.plot-title').ondblclick = async () => {
+        const nv = prompt('子图标题：', groupTitles[String(g)] || '');
+        if (nv !== null) {
+          await uiCmd('set_view', {titles: {[String(g)]: nv}, replace_titles: false});
+          refreshState();
+        }
+      };
+      p.ro = new ResizeObserver(() => {
+        if (body.clientWidth > 0 && (Math.abs(u.width - body.clientWidth) > 2 || Math.abs(u.height - p.h) > 1)) {
+          u.setSize({width: body.clientWidth, height: p.h});
+        }
+      });
+      p.ro.observe(body);
+    }
+    // ensure DOM order matches group order
+    const currentOrder = [...root.querySelectorAll('.plot-card')];
+    const desiredIdx = groups.findIndex(([gg]) => 'g:' + gg === key);
+    p.defH = defaultPlotH(groups.length);
+    if (currentOrder[desiredIdx] !== p.card) {
+      root.insertBefore(p.card, currentOrder[desiredIdx] || null);
+    }
+  }
+}
+
+function defaultGroupTitle(g, chs) {
+  if (chs.length === 1) return `子图 ${g} · ${chs[0].name}`;
+  return `子图 ${g} · ` + chs.map(c => shortName(c.name)).join(', ');
+}
+
+function updateLegendBar(p, chs, rawMap, tArr) {
+  const el = p.card.querySelector('.plot-legend');
+  if (!el) return;
+  el.innerHTML = chs.map(c => {
+    const raw = rawMap[c.name];
+    const v = (raw && raw.length) ? (raw[raw.length - 1] * c.scale + c.offset) : null;
+    const vs = v === null ? '--' : (Math.abs(v) >= 100 ? v.toFixed(1) : (Math.abs(v) >= 1 ? v.toFixed(3) : v.toFixed(4)));
+    return `<span class="lg-item"><span class="lg-bar" style="background:${c.color}"></span><span>${esc(shortName(c.name))}</span><b>${vs}</b><span class="muted">${esc(c.unit || '')}</span></span>`;
+  }).join('');
+}
+
+function pushDataToPlots() {
+  const groups = computeGroups();
+  for (const [g, chs] of groups) {
+    const p = plots.get('g:' + g);
+    if (!p) continue;
+    if (!localT.length) continue;
+    const data = [localT];
+    for (const c of chs) {
+      const raw = localV[c.name] || [];
+      const arr = new Array(raw.length);
+      const sc = c.scale, off = c.offset;
+      for (let i = 0; i < raw.length; i++) arr[i] = raw[i] * sc + off;
+      data.push(arr);
+    }
+    if (data.length !== p.u.series.length) continue;
+    p.lastData = data;
+    p.u.setData(data, p.autoY && !p.lastZoomed);
+    updateLegendBar(p, chs, localV, localT);
+  }
+}
+
+async function pollLive() {
+  try {
+    if (state && state.mode === 'replay') return;
+    const r = await req(`/api/poll?after=${lastSeq}&epoch=${localEpoch}&win=${state && state.frozen ? 0 : winS}&view=${encodeURIComponent(VIEW_ID)}`);
+    if (!r.ok) return;
+    const d = r.result;
+    if (d.reset) {
+      localT = d.times.slice();
+      localV = {};
+      for (const n of d.worker_names) localV[n] = (d.cols[n] || []).slice();
+      // also ensure arrays exist for channel names
+      for (const c of channels) if (!localV[c.name]) localV[c.name] = new Array(localT.length).fill(0);
+    } else if (d.times.length) {
+      for (const t of d.times) localT.push(t);
+      for (const n of d.worker_names) {
+        if (!localV[n]) localV[n] = new Array(Math.max(0, localT.length - d.times.length)).fill(0);
+        const src = d.cols[n] || [];
+        for (let i = 0; i < src.length; i++) localV[n].push(src[i]);
+      }
+      for (const n of Object.keys(localV)) {
+        while (localV[n].length < localT.length) localV[n].push(localV[n].length ? localV[n][localV[n].length - 1] : 0);
+        if (localV[n].length > localT.length) localV[n].splice(0, localV[n].length - localT.length);
+      }
+    }
+    lastSeq = d.seq_end;
+    localEpoch = d.epoch;
+    // local window trim (skip when frozen)
+    if (!d.frozen && localT.length && winS > 0) {
+      const tMax = localT[localT.length - 1];
+      let cut = 0;
+      while (cut < localT.length && localT[cut] < tMax - winS) cut++;
+      if (cut > 0) {
+        localT.splice(0, cut);
+        for (const k of Object.keys(localV)) localV[k].splice(0, cut);
+      }
+    }
+    if (!viewHold) pushDataToPlots();
+  } catch (e) {}
+}
+
+async function drawReplay() {
+  if (inReplayDraw) return;
+  if (!state || state.mode !== 'replay' || !channels.length) return;
+  inReplayDraw = true;
+  try {
+    const names = channels.map(c => c.name).join(',');
+    const r = await req('/api/replay_series?names=' + encodeURIComponent(names) + '&view=' + encodeURIComponent(VIEW_ID));
+    if (r.ok && r.result) {
+      const t = r.result.t;
+      const groups = computeGroups();
+      for (const [g, chs] of groups) {
+        const p = plots.get('g:' + g);
+        if (!p) continue;
+        const data = [t];
+        for (const c of chs) {
+          const raw = r.result.series[c.name] || [];
+          data.push(raw.map(v => v * c.scale + c.offset));
+        }
+        p.lastData = data;
+        p.u.setData(data, !p.lastZoomed);
+        updateLegendBar(p, chs, r.result.series, t);
+      }
+    }
+  } finally { inReplayDraw = false; }
+}
+
+// ---------------- Left panel UI ----------------
+function renderPresetButtons() {
+  const box = document.getElementById('presetBtns');
+  if (box.childElementCount === presets.length) return;
+  box.innerHTML = '';
+  presets.forEach(p => {
+    const b = document.createElement('button');
+    b.textContent = p.label;
+    b.onclick = () => {
+      const chs = [];
+      p.names.forEach((n, i) => chs.push({name: n, group: p.groups[i] || 1}));
+      applyChannelList(chs, true);
+    };
+    box.appendChild(b);
+  });
+}
+
+function renderChannelRows() {
+  const box = document.getElementById('chList');
+  const sig = JSON.stringify(channels);
+  if (box._lastSig === sig) {
+    // keep trigger source & datalist updated too
+    return;
+  }
+  box._lastSig = sig;
+  let html = '';
+  if (channels.length) {
+    html += '<div class="ch-row muted" style="border:none"><span></span><span>名称</span><span>组</span><span>倍率</span><span>偏移</span><span>单位</span><span></span></div>';
+  }
+  channels.forEach((c, i) => {
+    html += `<div class="ch-row" title="${esc(c.name)}">
+      <span class="dot" style="background:${c.color}"></span>
+      <span class="ch-name">${esc(shortName(c.name))}</span>
+      <select onchange="editCh(${i}, 'group', this.value)">${[1,2,3,4,5,6].map(g => `<option ${g==c.group?'selected':''}>${g}</option>`).join('')}</select>
+      <input value="${parseFloat(Number(c.scale).toPrecision(4))}" onchange="editCh(${i}, 'scale', this.value)">
+      <input value="${c.offset}" onchange="editCh(${i}, 'offset', this.value)">
+      <input value="${esc(c.unit || '')}" onchange="editCh(${i}, 'unit', this.value)">
+      <button style="padding:1px 4px" onclick="removeCh(${i})">×</button>
+    </div>`;
+  });
+  box.innerHTML = html;
+}
+
+function syncTrigOptions() {
+  const sel = document.getElementById('trigSrc');
+  const cur = sel.value;
+  sel.innerHTML = channels.map(c => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
+  if (channels.some(c => c.name === cur)) sel.value = cur;
+  // fill rawVar datalist with common runtime vars once symbols loaded
+  const dl = document.getElementById('rawVarList');
+  if (!dl.childElementCount) {
+    const common = ['spd_ref', 'run_req', 'hall_adv_deg10', 'hall_compensation', 'dir_inv'];
+    dl.innerHTML = common.map(n => `<option value="${n}">`).join('');
+  }
+}
+
+function onSymSearch() {
+  clearTimeout(symTimer);
+  symTimer = setTimeout(async () => {
+    const q = document.getElementById('symQ').value.trim();
+    const r = await req('/api/symbols?q=' + encodeURIComponent(q) + '&limit=200');
+    const box = document.getElementById('symList');
+    if (!r.ok) { box.innerHTML = '<div class="hint" style="padding:5px">请先「载入符号」</div>'; return; }
+    if (!r.result.length) { box.innerHTML = '<div class="hint" style="padding:5px">无匹配变量</div>'; return; }
+    box.innerHTML = '';
+    r.result.forEach(s => {
+      const div = document.createElement('div');
+      div.className = 'sym-item';
+      div.innerHTML = `<span>${esc(s.name)}</span><span><span class="sym-type">${esc(s.type)}</span> <button style="padding:0 6px">+</button></span>`;
+      div.onclick = () => addSym(s.name);
+      box.appendChild(div);
+    });
+  }, 180);
+}
+
+function nextGroup() {
+  const gs = channels.map(c => c.group);
+  for (let g = 1; g <= 4; g++) if (!gs.includes(g)) return g;
+  return (channels.length % 4) + 1;
+}
+
+function addSym(name) {
+  const g = Number(document.getElementById('addGroup').value) || nextGroup();
+  const item = {name, group: g};
+  if (channels.some(c => c.name === name)) { toast('该变量已在通道列表中'); return; }
+  applyChannelList([...channels.map(c => ({name: c.name, group: c.group, scale: c.scale, offset: c.offset, unit: c.unit})), item], false);
+}
+
+async function applyChannelList(chs, replace) {
+  const body = {channels: chs, replace, titles: groupTitles, window_s: winS, rate_hz: Number(document.getElementById('rateSel').value) || 0, disp_mode: dispMode};
+  // keep running if already sampling
+  if (state && state.sampling) body.start = true;
+  const r = await uiCmd('set_channels', body);
+  if (r.ok) { await refreshState(); lastSeq = 0; }
+}
+
+function applyPresetByName(label) {
+  const p = presets.find(x => x.label === label);
+  if (!p) return;
+  const chs = p.names.map((n, i) => ({name: n, group: p.groups[i] || 1}));
+  applyChannelList(chs, true);
+}
+
+function autoFour() {
+  // Standard 4-plot diagnostic view for this motor project
+  const chs = [
+    {name: 'g_spd.speed_fb_rpm', group: 1}, {name: 'spd_ref', group: 1},
+    {name: 'g_il.iq', group: 2}, {name: 'g_il.id', group: 2},
+    {name: 'g_il.uq_q15', group: 3}, {name: 'g_il.ud_q15', group: 3},
+    {name: 'g_board.udc_raw', group: 4}, {name: 'foc_lock', group: 5},
+  ];
+  uiCmd('set_channels', {
+    channels: chs, replace: true, window_s: 5.0,
+    titles: {'1': '转速 rpm（反馈 / 给定）', '2': '电流 Iq / Id (A)', '3': '电压 ud / uq (q15)', '4': '母线电压 Udc (V)', '5': '闭环锁定 foc_lock (1=锁定)'}
+  }).then(() => { refreshState(); lastSeq = 0; });
+}
+
+function editCh(i, field, val) {
+  const list = channels.map(c => ({name: c.name, group: c.group, scale: c.scale, offset: c.offset, unit: c.unit}));
+  if (field === 'group') list[i][field] = Number(val);
+  else if (field === 'scale' || field === 'offset') list[i][field] = parseFloat(val) || 0;
+  else list[i][field] = val;
+  uiCmd('set_channels', {channels: list, replace: true}).then(refreshState);
+}
+
+function removeCh(i) {
+  const list = channels.filter((_, idx) => idx !== i).map(c => ({name: c.name, group: c.group, scale: c.scale, offset: c.offset, unit: c.unit}));
+  uiCmd('set_channels', {channels: list, replace: true}).then(refreshState);
+}
+
+function clearCh() { uiCmd('set_channels', {channels: [], replace: true}).then(refreshState); }
+function addPresetOrKeep() { applyPresetByName('启动/切换观测'); }
+
+// ---------------- Top & actions ----------------
+document.getElementById('aiSwitch').addEventListener('change', async (e) => {
+  const r = await uiCmd('set_ai_auto', {enabled: e.target.checked});
+  if (r.ok) toast(e.target.checked ? 'AI AUTO 已开启：AI 现在可以自动连机、摆放波形并写入转速/启停' : 'AI AUTO 已关闭：AI 只能读取观测数据，不能写电机变量');
+  refreshState();
+});
+
+async function loadAxf() {
+  const r = await uiCmd('load_symbols', {path: document.getElementById('axfPath').value.trim()});
+  if (r.ok) toast('符号加载成功：' + r.result.count + ' 个变量');
+  refreshState();
+}
+
+async function toggleConn() {
+  if (state && state.connected) await uiCmd('disconnect');
+  else await uiCmd('connect', {device: document.getElementById('devName').value, speed_khz: Number(document.getElementById('swdKhz').value)});
+  refreshState();
+}
+
+async function startSample() {
+  const r = await uiCmd('start', {rate_hz: Number(document.getElementById('rateSel').value) || 0});
+  if (r.ok) { lastSeq = 0; toast('已开始采样'); }
+  refreshState();
+}
+async function stopSample() { await uiCmd('stop'); refreshState(); }
+
+  function setWin(v) {
+  winS = parseFloat(v);
+  const sel = document.getElementById('winSel');
+  if (sel) {
+    const opt = Array.from(sel.options).find(o => Math.abs(parseFloat(o.value) - winS) < 1e-6);
+    if (opt) sel.value = opt.value;
+  }
+  uiCmd('set_view', {window_s: winS});
+}
+function setDisp(v) { dispMode = v; uiCmd('set_view', {disp_mode: v}).then(refreshState); }
+
+async function writeMotor(name, value) {
+  if (!motorConfirmed) {
+    if (!confirm('确认通过 SWD 直接写入电机控制变量（影响电机启停/转速）？\n请确保台架与供电安全。')) return;
+    motorConfirmed = true;
+  }
+  const r = await uiCmd('write', {name, value});
+  if (r.ok) pollMotor();
+}
+
+function quickSpd(v) {
+  document.getElementById('spdIn').value = v;
+  writeMotor('spd_ref', v);
+}
+
+function writeRaw() {
+  const name = document.getElementById('rawVar').value.trim();
+  const val = Number(document.getElementById('rawVal').value);
+  if (!name || isNaN(val)) { toast('请输入变量名和数值', true); return; }
+  writeMotor(name, val);
+}
+
+function armTrig() {
+  uiCmd('arm_trigger', {
+    name: document.getElementById('trigSrc').value,
+    mode: document.getElementById('trigMode').value,
+    level: Number(document.getElementById('trigLvl').value),
+    window_s: Number(document.getElementById('trigWin').value),
+    pre_pct: Number(document.getElementById('trigPre').value),
+    auto_rearm: document.getElementById('trigRearm').checked
+  }).then(r => { if (r.ok) { lastSeq = 0; toast('触发已布防并开始采样'); refreshState(); } });
+}
+
+async function doReplay() {
+  const p = document.getElementById('replayPath').value.trim();
+  if (!p) { toast('请输入 CSV 路径或点击下方快捷文件', true); return; }
+  const r = await uiCmd('replay', {path: p});
+  if (r.ok) { await refreshState(); }
+}
+
+async function backLive() {
+  await uiCmd('back_to_live');
+  await refreshState();
+  localT = []; localV = {}; lastSeq = 0;
+}
+
+async function loadCsvChips() {
+  try {
+    const r = await req('/api/csv_files');
+    if (r.ok && r.result) {
+      const box = document.getElementById('csvChips');
+      box.innerHTML = '';
+      r.result.slice(0, 5).forEach(f => {
+        const b = document.createElement('button');
+        b.textContent = f.label;
+        b.title = f.path;
+        b.onclick = async () => {
+          document.getElementById('replayPath').value = f.path;
+          const rr = await uiCmd('replay', {path: f.path});
+          if (rr.ok) refreshState();
+        };
+        box.appendChild(b);
+      });
+    }
+  } catch (e) {}
+}
+
+// ---------------- Resize & Zoom (界面拉伸与缩放) ----------------
+function defaultPlotH(nGroups) {
+  return nGroups >= 4 ? 198 : (nGroups === 3 ? 238 : 278);
+}
+
+function saveHeights() {
+  try { localStorage.setItem('plotHeights' + STG, JSON.stringify(plotHeights)); } catch (e) {}
+}
+
+function resetPlotView(p) {
+  p.autoY = true;
+  p.lastZoomed = false;
+  if (p.lastData) p.u.setData(p.lastData, true);
+}
+
+function setPlotH(p, gKey, h, persist) {
+  p.h = Math.max(100, Math.min(1400, Math.round(h)));
+  if (p.body.clientWidth > 0) p.u.setSize({width: p.body.clientWidth, height: p.h});
+  if (persist) { plotHeights[gKey] = p.h; saveHeights(); }
+}
+
+function attachPlotResize(p, gKey) {
+  const bar = p.card.querySelector('.plot-resize');
+  if (!bar) return;
+  bar.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const startH = p.h;
+    bar.classList.add('dragging');
+    document.body.classList.add('ui-dragging');
+    document.body.style.cursor = 'ns-resize';
+    const onMove = ev => {
+      const dy = (ev.clientY - startY) / uiZoom;
+      setPlotH(p, gKey, startH + dy, false);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', onUp, true);
+      bar.classList.remove('dragging');
+      document.body.classList.remove('ui-dragging');
+      document.body.style.cursor = '';
+      plotHeights[gKey] = p.h;
+      saveHeights();
+    };
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', onUp, true);
+  });
+  bar.addEventListener('dblclick', e => {
+    e.stopPropagation();
+    delete plotHeights[gKey];
+    saveHeights();
+    setPlotH(p, gKey, defaultPlotH(computeGroups().length), false);
+  });
+}
+
+function resetHeights() {
+  plotHeights = {};
+  saveHeights();
+  const def = defaultPlotH(computeGroups().length);
+  for (const p of plots.values()) setPlotH(p, '', def, false);
+  toast('已恢复所有子图默认高度');
+}
+
+function syncLayoutHeight() {
+  const layout = document.querySelector('.layout');
+  const topbar = document.querySelector('.topbar');
+  if (!layout || !topbar) return;
+  if (window.innerWidth <= 1000) {
+    layout.style.height = '';
+    layout.style.minHeight = '';
+    return;
+  }
+  // CSS zoom 下内部坐标为未缩放像素：可视高度对应内部高度 = innerHeight / zoom
+  const h = Math.max(300, window.innerHeight / uiZoom - topbar.offsetHeight - 3);
+  layout.style.height = h.toFixed(1) + 'px';
+  layout.style.minHeight = '300px';
+}
+
+function refreshPlotSizes() {
+  for (const p of plots.values()) {
+    const w = p.body.clientWidth || p.u.width;
+    if (w > 0) p.u.setSize({width: w, height: p.h});
+  }
+}
+
+function applyZoom(z, save=true) {
+  uiZoom = Math.round(Math.max(0.6, Math.min(2.0, z)) * 10) / 10;
+  document.body.style.zoom = uiZoom;
+  const el = document.getElementById('zoomPct');
+  if (el) el.textContent = Math.round(uiZoom * 100) + '%';
+  if (save) { try { localStorage.setItem('uiZoom' + STG, String(uiZoom)); } catch (e) {} }
+  syncLayoutHeight();
+  requestAnimationFrame(refreshPlotSizes);
+}
+
+function zoomBy(dz) { applyZoom(uiZoom + dz); }
+
+function toggleFullScreen() {
+  if (!document.fullscreenElement) {
+    if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  } else {
+    document.exitFullscreen();
+  }
+}
+document.addEventListener('fullscreenchange', () => {
+  const b = document.getElementById('btnFull');
+  if (b) b.textContent = document.fullscreenElement ? '退出全屏' : '全屏';
+  syncLayoutHeight();
+  setTimeout(refreshPlotSizes, 60);
+});
+
+// 左栏与示波器主区之间的竖向拖拽条
+function initColumnSplitter() {
+  const sp = document.getElementById('colSplitter');
+  const sb = document.querySelector('.sidebar');
+  if (!sp || !sb) return;
+  const applyW = w => {
+    w = Math.max(230, Math.min(780, Math.round(w)));
+    sb.style.width = w + 'px';
+    sb.style.minWidth = w + 'px';
+  };
+  const saved = parseInt(localStorage.getItem('sbWidth' + STG) || '0', 10);
+  if (saved >= 230 && saved <= 780) applyW(saved);
+
+  sp.addEventListener('mousedown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX, startW = sb.offsetWidth;
+    sp.classList.add('dragging');
+    document.body.classList.add('ui-dragging');
+    document.body.style.cursor = 'col-resize';
+    const onMove = ev => {
+      applyW(startW + (ev.clientX - startX) / uiZoom);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', onUp, true);
+      sp.classList.remove('dragging');
+      document.body.classList.remove('ui-dragging');
+      document.body.style.cursor = '';
+      try { localStorage.setItem('sbWidth' + STG, String(sb.offsetWidth)); } catch (e2) {}
+      refreshPlotSizes();
+    };
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', onUp, true);
+  });
+  sp.addEventListener('dblclick', () => {
+    applyW(348);
+    try { localStorage.setItem('sbWidth' + STG, '348'); } catch (e) {}
+    refreshPlotSizes();
+  });
+}
+
+// 滚轮：Ctrl+滚轮缩放整个界面；普通滚轮放在波形上缩放时间轴
+let winWheelTimer = null;
+function syncWinSelUI() {
+  const sel = document.getElementById('winSel');
+  if (!sel) return;
+  const opt = Array.from(sel.options).find(o => Math.abs(parseFloat(o.value) - winS) < 1e-6);
+  if (opt) sel.value = opt.value;
+}
+
+function stepTimebase(dir) {
+  let idx = 0, best = 1e9;
+  WIN_STEPS.forEach((w, i) => { const d = Math.abs(Math.log(w / winS)); if (d < best) { best = d; idx = i; } });
+  const ni = Math.max(0, Math.min(WIN_STEPS.length - 1, idx + dir));
+  if (WIN_STEPS[ni] === winS) return;
+  winS = WIN_STEPS[ni];
+  syncWinSelUI();
+  lastSeq = 0;  // 触发重新拉取窗口内历史点，扩大时间窗也能立即看到左侧波形
+  clearTimeout(winWheelTimer);
+  winWheelTimer = setTimeout(() => uiCmd('set_view', {window_s: winS}), 120);
+}
+
+window.addEventListener('wheel', e => {
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault();
+    zoomBy(e.deltaY < 0 ? 0.1 : -0.1);
+    return;
+  }
+  const bodyEl = e.target && e.target.closest ? e.target.closest('.plot-body') : null;
+  if (!bodyEl || e.target.closest('.plot-resize')) return;
+  e.preventDefault();
+  const isReplay = state && state.mode === 'replay';
+  const isFrozen = state && state.frozen && !isReplay;
+  if (!isReplay && !isFrozen) {
+    // 实时模式：滚轮向下缩小时间窗（看细节），向上拉长时间窗
+    stepTimebase(e.deltaY < 0 ? -1 : 1);
+  } else {
+    // 回放/冻结模式：以鼠标位置为锚点缩放 X 轴范围
+    let found = null;
+    for (const p of plots.values()) { if (p.body === bodyEl) { found = p; break; } }
+    if (!found) return;
+    const u = found.u;
+    const r = u.over.getBoundingClientRect();
+    if (r.width <= 0) return;
+    const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    const cmin = u.scales.x.min, cmax = u.scales.x.max;
+    if (!isFinite(cmin) || !isFinite(cmax) || cmax <= cmin) return;
+    const factor = e.deltaY < 0 ? 0.8 : 1.25;
+    const span = Math.max(0.01, (cmax - cmin) * factor);
+    const anchor = cmin + f * (cmax - cmin);
+    const nmin = anchor - f * span;
+    u.setScale('x', {min: nmin, max: nmin + span});
+    found.lastZoomed = true;
+  }
+}, {passive: false});
+
+window.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  if (e.key === '=' || e.key === '+') { e.preventDefault(); zoomBy(0.1); }
+  else if (e.key === '-') { e.preventDefault(); zoomBy(-0.1); }
+  else if (e.key === '0') { e.preventDefault(); applyZoom(1); }
+});
+
+window.addEventListener('resize', () => {
+  syncLayoutHeight();
+  refreshPlotSizes();
+});
+
+// ---------------- Multi-window / child views / grid ----------------
+function openChildWindow(vid) {
+  const id = vid || ('w' + Math.random().toString(36).slice(2, 6));
+  const url = location.pathname + '?view=' + encodeURIComponent(id);
+  const w = window.open(url, '_blank', 'popup=yes,width=1180,height=820');
+  if (!w) toast('浏览器拦截了弹出窗口，请允许本站点弹窗', true);
+}
+
+function popOutView() {
+  const url = location.pathname + '?view=' + encodeURIComponent(VIEW_ID);
+  window.open(url, '_blank', 'popup=yes,width=1280,height=860');
+}
+
+function toggleViewHold() {
+  viewHold = !viewHold;
+  const b = document.getElementById('btnHold');
+  if (b) {
+    b.textContent = viewHold ? '继续画面' : '冻结画面';
+    b.className = viewHold ? 'warn' : '';
+  }
+  toast(viewHold ? '本窗口画面已冻结（其他窗口、采样和电机均不受影响）' : '本窗口已恢复实时显示');
+}
+
+function applySideVis() {
+  const sb = document.querySelector('.sidebar');
+  const sp = document.getElementById('colSplitter');
+  if (sb) sb.style.display = sideVisible ? '' : 'none';
+  if (sp) sp.style.display = sideVisible ? '' : 'none';
+  requestAnimationFrame(() => { syncLayoutHeight(); refreshPlotSizes(); });
+}
+function toggleSidebar() { sideVisible = !sideVisible; applySideVis(); }
+
+function setGridMode(n) {
+  gridMode = n;
+  const mg = document.getElementById('multiGrid');
+  const plotsEl = document.getElementById('plots');
+  document.querySelectorAll('#gridBtns button[data-gm]').forEach(b => {
+    b.className = Number(b.getAttribute('data-gm')) === n ? 'primary' : '';
+  });
+  if (!n) {
+    mg.style.display = 'none';
+    plotsEl.style.display = '';
+    return;
+  }
+  plotsEl.style.display = 'none';
+  mg.style.display = 'grid';
+  mg.style.gridTemplateColumns = 'minmax(0,1fr) minmax(0,1fr)';
+  mg.style.gridTemplateRows = n === 2 ? 'minmax(0,1fr)' : 'minmax(0,1fr) minmax(0,1fr)';
+  const wantIds = n === 2 ? ['tileA', 'tileB'] : ['tileA', 'tileB', 'tileC', 'tileD'];
+  // 同规格重复点击不重建 iframe，保留各子窗口实时状态
+  if (mg.dataset.gm === String(n) && mg.childElementCount === wantIds.length) return;
+  mg.dataset.gm = String(n);
+  mg.innerHTML = '';
+  for (const tid of wantIds) {
+    const cell = document.createElement('div');
+    cell.className = 'mg-cell';
+    const fr = document.createElement('iframe');
+    fr.src = location.pathname + '?view=' + tid + '&embed=1';
+    fr.setAttribute('allow', 'fullscreen');
+    cell.appendChild(fr);
+    mg.appendChild(cell);
+  }
+}
+
+// ---------------- 16kHz 固件快照面板 ----------------
+const DEFAULT_SNAP_SOURCES = [
+  {key:'iu', short:'iu', label:'相电流 iu', unit:'A'}, {key:'iv', short:'iv', label:'相电流 iv', unit:'A'},
+  {key:'iw', short:'iw', label:'相电流 iw', unit:'A'}, {key:'iq', short:'iq', label:'q轴电流 iq', unit:'A'},
+  {key:'id', short:'id', label:'d轴电流 id', unit:'A'}, {key:'iq_ref', short:'iq_ref', label:'iq给定 iq_ref', unit:'A'},
+  {key:'id_ref', short:'id_ref', label:'id给定 id_ref', unit:'A'}, {key:'uq', short:'uq', label:'q轴电压 uq', unit:'q15'},
+  {key:'ud', short:'ud', label:'d轴电压 ud', unit:'q15'}, {key:'udc', short:'udc', label:'母线电压 Udc', unit:'V'},
+  {key:'iu_raw', short:'iu_raw', label:'iu原始ADC码', unit:'code'}, {key:'iv_raw', short:'iv_raw', label:'iv原始ADC码', unit:'code'},
+  {key:'hall', short:'hall', label:'霍尔状态hall', unit:'1..6'}
+];
+let snapSourcesMeta = DEFAULT_SNAP_SOURCES;
+
+function fillSnapSelect(sel, list) {
+  const cur = sel.value;
+  sel.innerHTML = '';
+  for (const s of list) {
+    const o = document.createElement('option');
+    o.value = s.key;
+    o.textContent = `${s.label} (${s.unit})`;
+    sel.appendChild(o);
+  }
+  if (cur && list.some(s => s.key === cur)) sel.value = cur;
+}
+
+function initSnapPanel() {
+  const defs = ['iu', 'iv', 'iq', 'uq'];
+  for (let i = 0; i < 4; i++) {
+    const el = document.getElementById('snapS' + i);
+    if (el && el.options.length === 0) fillSnapSelect(el, snapSourcesMeta);
+    if (el && !el.value) el.value = defs[i];
+  }
+  for (let i = 0; i < 4; i++) { const el = document.getElementById('snapS' + i); if (el) el.onchange = updateSnapTrigVis; }
+  const tc = document.getElementById('snapTrigCh');
+  if (tc) tc.onchange = updateSnapTrigVis;
+  updateSnapTrigVis();
+  updateSnapSpanHint();
+}
+
+function snapTrigUnit() {
+  const i = parseInt((document.getElementById('snapTrigCh') || {}).value || '0', 10) || 0;
+  const sel = document.getElementById('snapS' + i);
+  const m = sel && snapSourcesMeta.find(s => s.key === sel.value);
+  return m ? m.unit : '';
+}
+
+function updateSnapTrigVis() {
+  const mode = (document.getElementById('snapMode') || {}).value || 'auto';
+  const lvl = document.getElementById('snapLvl');
+  if (lvl) {
+    lvl.disabled = (mode === 'auto');
+    const u = snapTrigUnit();
+    lvl.title = `触发阈值，单位 ${u}（电流通道填 A，如 0.3；q15 电压填码值）`;
+    lvl.placeholder = u;
+  }
+}
+
+function updateSnapSpanHint() {
+  const dec = parseFloat((document.getElementById('snapDecim') || {}).value || '1') || 1;
+  const el = document.getElementById('snapInfo');
+  if (el) el.textContent = `预触发后共 128 点，步长 ${(dec * 62.5).toFixed(dec >= 2 ? 0 : 1)}µs，总窗口 ${(8 * dec).toFixed(0)}ms（严格同步 16kHz ADC 节拍）。`;
+}
+
+function syncSnapPanel(d) {
+  if (d.snap_sources && d.snap_sources.length) {
+    if (snapSourcesMeta !== d.snap_sources && snapSourcesMeta._loaded !== true) {
+      snapSourcesMeta = d.snap_sources;
+      const defs = ['iu', 'iv', 'iq', 'uq'];
+      for (let i = 0; i < 4; i++) {
+        const el = document.getElementById('snapS' + i);
+        const want = el && el.value ? el.value : defs[i];
+        fillSnapSelect(el, snapSourcesMeta);
+        if (el) el.value = want;
+      }
+      snapSourcesMeta._loaded = true;
+    }
+  }
+  const sup = !!d.snap_supported;
+  const box = document.getElementById('snapCard');
+  if (box) box._lastSup = box._lastSup === undefined ? sup : box._lastSup;
+  if (box && box._supInitDone !== true) {
+    box._supInitDone = true;
+    if (!sup) {
+      const el = document.getElementById('snapInfo');
+      if (el) el.textContent = '提示：当前符号/固件尚无快照变量，烧录新固件并「载入符号」后可用（会自动重试载入）。';
+    }
+  } else if (box && box._lastSup !== sup) {
+    box._lastSup = sup;
+    const el = document.getElementById('snapInfo');
+    if (el && sup) el.textContent = '已检测到 16kHz 快照固件，可直接抓取。';
+  }
+}
+
+async function doSnapCapture() {
+  initSnapPanel();
+  const sources = [0, 1, 2, 3].map(i => document.getElementById('snapS' + i).value);
+  const decim = parseInt(document.getElementById('snapDecim').value, 10) || 1;
+  const pre = Math.max(0, Math.min(255, parseInt(document.getElementById('snapPre').value, 10) || 0));
+  const trig_mode = document.getElementById('snapMode').value;
+  const trig_ch = parseInt(document.getElementById('snapTrigCh').value, 10) || 0;
+  const level = parseFloat(document.getElementById('snapLvl').value || '0') || 0;
+  const layout = document.getElementById('snapLayout').value || 'separate';
+  const btn = document.getElementById('btnSnapGo');
+  const info = document.getElementById('snapInfo');
+  btn.disabled = true; btn.textContent = '抓取中...';
+  info.textContent = trig_mode === 'auto' ? '正在布防并读取 1KB 快照缓冲...' : '正在等待触发条件满足（超时将自动抓取最新片段）...';
+  try {
+    viewHold = false;
+    const r = await uiCmd('snap_capture', {sources, decim, pre, trig_mode, trig_ch, level, layout, timeout_s: trig_mode === 'auto' ? 1.5 : 3.0});
+    if (r.ok && r.result) {
+      const res = r.result;
+      for (const p of plots.values()) { p.lastZoomed = false; p.autoY = true; }
+      await refreshState();
+      await drawReplay();
+      const stTxt = (res.stats || []).map(s => `${s.short}:${s.min.toFixed(3)}~${s.max.toFixed(3)}${s.unit}`).join('  ');
+      info.textContent = `✓ ${res.n}点 × ${res.dt_us}µs (${res.span_ms}ms)，触发位置索引 ${res.trig_idx}。${stTxt}`;
+      info.title = `${res.note}\n${stTxt}\nCSV: ${res.csv_name || ''}`;
+      toast(res.timed_out ? '超时未触发，已抓取当前最新片段' : `已抓取 16kHz 快照（${res.dt_us}µs 精确步长）`, !!res.timed_out);
+      loadCsvChips();
+    } else {
+      info.textContent = '快照抓取失败：' + (r.error || '未知错误');
+    }
+  } catch (e) {
+    info.textContent = '快照抓取异常：' + e;
+  } finally {
+    btn.disabled = false; btn.textContent = '⚡ 抓取 16kHz 快照';
+  }
+}
+
+// init layout/zoom prefs
+initColumnSplitter();
+initSnapPanel();
+applySideVis();
+applyZoom(uiZoom, false);
+
+// loops
+refreshState().then(loadCsvChips);
+setInterval(refreshState, 850);
+setInterval(pollMotor, 1000);
+function liveTick() { pollLive().finally(() => setTimeout(liveTick, 75)); }
+liveTick();
+</script>
+</body>
+</html>

@@ -7,13 +7,10 @@
 extern "C" {
 #endif
 
+/* Minimal TX helpers for MOTOR_HALL_UART_ONLY hand-turn learn mode only. */
 void BoardUart_Init(void);
 void BoardUart_PutChar(char c);
 void BoardUart_PutStr(const char *s);
-void BoardUart_PutU32(uint32_t v);
-void BoardUart_PutI32(int32_t v);
-/* Stage0 CSV poll */
-void BoardUart_Poll(void);
 
 #ifdef __cplusplus
 }

@@ -12,7 +12,7 @@
 
 #define BOARD_SQRT3_Q15   ((int32_t)56756)  /* 1.73205 * 32768 */
 
-RAM_FN int32_t BoardSvm_CalSinCos(int16_t qA)
+RAM_HOT int32_t BoardSvm_CalSinCos(int16_t qA)
 {
   uint16_t angle = (uint16_t)qA;
   uint16_t quad = (uint16_t)(angle >> 14);
@@ -43,7 +43,7 @@ void BoardSvm_Init(void)
 
 /* ualpha_q15/ubeta_q15: same units as ud_q15/uq_q15,
    full scale = BOARD_IL_PCT_MAX/2 (~80% modulation depth). */
-RAM_FN static void Svm_InverseClarke(int16_t ualpha_q15, int16_t ubeta_q15,
+RAM_HOT static void Svm_InverseClarke(int16_t ualpha_q15, int16_t ubeta_q15,
                                      int32_t *ua, int32_t *ub, int32_t *uc)
 {
   int32_t ubeta_sqrt3;
@@ -54,7 +54,7 @@ RAM_FN static void Svm_InverseClarke(int16_t ualpha_q15, int16_t ubeta_q15,
   *uc = ((int32_t)(-ualpha_q15) - ubeta_sqrt3) >> 1;
 }
 
-RAM_FN static void Svm_ZeroSequence(int32_t *ua, int32_t *ub, int32_t *uc)
+RAM_HOT static void Svm_ZeroSequence(int32_t *ua, int32_t *ub, int32_t *uc)
 {
   int32_t maximum;
   int32_t minimum;
@@ -70,7 +70,7 @@ RAM_FN static void Svm_ZeroSequence(int32_t *ua, int32_t *ub, int32_t *uc)
   *uc -= midpoint;
 }
 
-RAM_FN static int32_t Svm_PhaseToCcr(int32_t phase_q15)
+RAM_HOT static int32_t Svm_PhaseToCcr(int32_t phase_q15)
 {
   const int32_t half_period = (int32_t)(BOARD_PWM_PERIOD >> 1);
   const int32_t ccr_max = (int32_t)BOARD_PWM_PERIOD - (int32_t)BOARD_PWM_DEADTIME;
@@ -92,7 +92,7 @@ RAM_FN static int32_t Svm_PhaseToCcr(int32_t phase_q15)
   return ccr;
 }
 
-RAM_FN void BoardSvm_UsOutAB(int16_t ualpha_q15, int16_t ubeta_q15)
+RAM_HOT void BoardSvm_UsOutAB(int16_t ualpha_q15, int16_t ubeta_q15)
 {
   int32_t ua;
   int32_t ub;

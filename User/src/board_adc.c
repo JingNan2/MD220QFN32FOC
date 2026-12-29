@@ -8,8 +8,13 @@
 #include "board_cfg.h"
 #include "board_ctx.h"
 #include "board_isrtim.h"
+#include "board_il.h"
+#include "board_spd.h"
 #include "app_stage.h"
 #include "ys32md220.h"
+
+extern volatile uint8_t hall_raw_state;
+extern volatile uint16_t g_dbg_hall_lost_ms;
 
 #if (BOARD_ADC_OFFSET_SAMPLES != 256u)
 #error "BoardAdc_CaptureOffset is hard-wired to 256 samples (>>8)"
@@ -92,7 +97,7 @@ void BoardAdc_Init(void)
   BoardAdc_ConfigIrq();
 }
 
-RAM_FN static void Adc_ReadInjected(void)
+RAM_HOT static void Adc_ReadInjected(void)
 {
   g_board.udc_raw = (uint16_t)ADC->JDR3;
   g_board.iu_raw = (uint16_t)ADC->JDR4;
@@ -100,7 +105,7 @@ RAM_FN static void Adc_ReadInjected(void)
   g_board.jeoseq_count++;
 }
 
-RAM_FN static void Adc_UpdateCurrents(void)
+RAM_HOT static void Adc_UpdateCurrents(void)
 {
   int16_t iu;
   int16_t iv;
@@ -121,8 +126,193 @@ RAM_FN static void Adc_UpdateCurrents(void)
   g_board.iw = (int16_t)(-(iu + iv));
 }
 
+/* ---- 16 kHz synchronous snapshot buffer (4 ch x 128 int16 = 1024 B ZI) ----
+ * Uninitialized on purpose -> stays ZI so 2KB is not copied from Flash.
+ * Code runs from Flash (BOARD_ISR_IN_RAM=0); cost while idle is a few cycles. */
+volatile int16_t  g_snap_data[BOARD_SNAP_N * BOARD_SNAP_CH];
+volatile uint8_t  g_snap_state = BOARD_SNAP_ST_IDLE;
+volatile uint8_t  g_snap_cmd = BOARD_SNAP_CMD_NONE;
+volatile uint16_t g_snap_src[BOARD_SNAP_CH] = {
+  BOARD_SNAP_SRC_IU, BOARD_SNAP_SRC_IV, BOARD_SNAP_SRC_IQ, BOARD_SNAP_SRC_UQ_Q15
+};
+volatile uint16_t g_snap_decim = 1u;
+volatile uint16_t g_snap_pre = 32u;
+volatile uint8_t  g_snap_trig_ch = 0u;
+volatile uint8_t  g_snap_trig_mode = 0u;
+volatile int16_t  g_snap_trig_level = 0;
+volatile uint16_t g_snap_wr = 0u;
+volatile uint16_t g_snap_filled = 0u;
+volatile uint16_t g_snap_post = 0u;
+volatile uint16_t g_snap_seq = 0u;
+
+static uint16_t s_snap_div = 0u;
+static uint16_t s_snap_post_target = 0u;
+static int16_t  s_snap_prev = 0;
+
+static int16_t Snap_ReadSrc(uint16_t src)
+{
+  switch (src)
+  {
+    case BOARD_SNAP_SRC_IU:      return g_board.iu;
+    case BOARD_SNAP_SRC_IV:      return g_board.iv;
+    case BOARD_SNAP_SRC_IW:      return g_board.iw;
+    case BOARD_SNAP_SRC_IQ:      return g_il.iq;
+    case BOARD_SNAP_SRC_ID:      return g_il.id;
+    case BOARD_SNAP_SRC_IQ_REF:  return g_il.iq_ref;
+    case BOARD_SNAP_SRC_ID_REF:  return g_il.id_ref;
+    case BOARD_SNAP_SRC_UQ_Q15:  return g_il.uq_q15;
+    case BOARD_SNAP_SRC_UD_Q15:  return g_il.ud_q15;
+    case BOARD_SNAP_SRC_UDC_RAW: return (int16_t)g_board.udc_raw;
+    case BOARD_SNAP_SRC_IU_RAW:  return (int16_t)g_board.iu_raw;
+    case BOARD_SNAP_SRC_IV_RAW:  return (int16_t)g_board.iv_raw;
+    case BOARD_SNAP_SRC_HALL:    return (int16_t)g_board.hall_state;
+    case BOARD_SNAP_SRC_HALL_PACK:
+      return (int16_t)((uint16_t)hall_raw_state |
+                       ((uint16_t)g_board.hall_state << 4) |
+                       ((uint16_t)g_board.hall_valid << 8));
+    case BOARD_SNAP_SRC_ANGLE_Q16: return (int16_t)dbg_angle_q16;
+    case BOARD_SNAP_SRC_SPD_FB:    return (int16_t)g_spd.speed_fb_rpm;
+    case BOARD_SNAP_SRC_HALL_LOST_MS: return (int16_t)g_dbg_hall_lost_ms;
+    default:                     return g_board.iu;
+  }
+}
+
+static void Snap_IsrTick(void)
+{
+  uint8_t cmd = g_snap_cmd;
+  uint8_t state = g_snap_state;
+  uint16_t decim;
+  uint16_t wr;
+  uint16_t filled;
+  uint16_t pre;
+  uint16_t tch;
+  uint16_t i;
+  int16_t v[4];
+  int16_t cur;
+  int16_t lvl;
+  uint8_t fire;
+
+  if (cmd != BOARD_SNAP_CMD_NONE)
+  {
+    g_snap_cmd = BOARD_SNAP_CMD_NONE;
+    if (cmd == BOARD_SNAP_CMD_ARM)
+    {
+      g_snap_wr = 0u;
+      g_snap_filled = 0u;
+      g_snap_post = 0u;
+      s_snap_div = 0u;
+      pre = g_snap_pre;
+      if (pre >= BOARD_SNAP_N)
+      {
+        pre = BOARD_SNAP_N - 1u;
+      }
+      s_snap_post_target = (uint16_t)(BOARD_SNAP_N - 1u - pre);
+      state = BOARD_SNAP_ST_ARMED;
+      g_snap_state = state;
+      /* initialize previous level for edge trigger on first armed sample */
+      tch = (uint16_t)(g_snap_trig_ch & 3u);
+      s_snap_prev = Snap_ReadSrc(g_snap_src[tch]);
+    }
+    else if (cmd == BOARD_SNAP_CMD_FORCE)
+    {
+      if ((state == BOARD_SNAP_ST_ARMED) || (state == BOARD_SNAP_ST_POST))
+      {
+        state = BOARD_SNAP_ST_DONE;
+        g_snap_state = state;
+        g_snap_seq++;
+      }
+      return;
+    }
+  }
+
+  if ((state != BOARD_SNAP_ST_ARMED) && (state != BOARD_SNAP_ST_POST))
+  {
+    return;
+  }
+
+  if (s_snap_div > 0u)
+  {
+    s_snap_div--;
+    return;
+  }
+  decim = g_snap_decim;
+  if ((decim == 0u) || (decim > 256u))
+  {
+    decim = 1u;
+  }
+  s_snap_div = (uint16_t)(decim - 1u);
+
+  for (i = 0u; i < 4u; i++)
+  {
+    v[i] = Snap_ReadSrc(g_snap_src[i]);
+  }
+
+  wr = g_snap_wr;
+  filled = g_snap_filled;
+  for (i = 0u; i < 4u; i++)
+  {
+    g_snap_data[(uint16_t)((wr << 2) + i)] = v[i];
+  }
+  wr = (uint16_t)((wr + 1u) & BOARD_SNAP_MASK);
+  if (filled < BOARD_SNAP_N)
+  {
+    filled++;
+  }
+  g_snap_wr = wr;
+  g_snap_filled = filled;
+
+  if (state == BOARD_SNAP_ST_ARMED)
+  {
+    tch = (uint16_t)(g_snap_trig_ch & 3u);
+    cur = v[tch];
+    lvl = g_snap_trig_level;
+    pre = g_snap_pre;
+    if (pre >= BOARD_SNAP_N)
+    {
+      pre = (uint16_t)(BOARD_SNAP_N - 1u);
+    }
+    fire = 0u;
+    if ((uint16_t)(filled - 1u) >= pre)
+    {
+      switch (g_snap_trig_mode)
+      {
+        case 0u: fire = 1u; break;                         /* auto */
+        case 1u: if ((s_snap_prev < lvl) && (cur >= lvl)) fire = 1u; break; /* rising */
+        case 2u: if ((s_snap_prev >= lvl) && (cur < lvl)) fire = 1u; break; /* falling */
+        case 3u: if (cur >= lvl) fire = 1u; break;          /* above */
+        case 4u: if (cur <= lvl) fire = 1u; break;          /* below */
+        default: break;
+      }
+    }
+    s_snap_prev = cur;
+    if (fire != 0u)
+    {
+      g_snap_post = 0u;
+      if (s_snap_post_target == 0u)
+      {
+        g_snap_state = BOARD_SNAP_ST_DONE;
+        g_snap_seq++;
+      }
+      else
+      {
+        g_snap_state = BOARD_SNAP_ST_POST;
+      }
+    }
+  }
+  else /* BOARD_SNAP_ST_POST */
+  {
+    uint16_t post = (uint16_t)(g_snap_post + 1u);
+    g_snap_post = post;
+    if (post >= s_snap_post_target)
+    {
+      g_snap_state = BOARD_SNAP_ST_DONE;
+      g_snap_seq++;
+    }
+  }
+}
+
 #if (BOARD_ISR_STATS_ENABLE != 0)
-RAM_FN static void Adc_TrackBudget(uint16_t start_tick)
+RAM_HOT static void Adc_TrackBudget(uint16_t start_tick)
 {
   uint16_t cycles;
 
@@ -143,7 +333,7 @@ RAM_FN static void Adc_TrackBudget(uint16_t start_tick)
 }
 #endif
 
-RAM_FN void BoardAdc_IRQHandler(void)
+RAM_HOT void BoardAdc_IRQHandler(void)
 {
 #if (BOARD_ISR_STATS_ENABLE != 0)
   uint16_t start_tick;
@@ -164,6 +354,8 @@ RAM_FN void BoardAdc_IRQHandler(void)
   AppStage_OnPwmTick();
 
   ADC->SR &= ~(uint32_t)(ADC_FLAG_JEOC | ADC_FLAG_JEOSEQ | ADC_FLAG_JSTRT);
+
+  Snap_IsrTick();
 
 #if (BOARD_ISR_STATS_ENABLE != 0)
   Adc_TrackBudget(start_tick);
