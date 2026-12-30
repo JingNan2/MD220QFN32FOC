@@ -88,7 +88,7 @@ static int8_t s_speed_sign = 1;
 
 /* 6-edge (one electrical revolution) dt window: cancels Hall placement error */
 #define SPD_EDGE_WINDOW          (6u)
-#define SPD_RPM_MAX              (4500)  /* rpm, mechanical */
+#define SPD_RPM_MAX              (BOARD_SPD_REF_MAX_RPM)  /* rpm, mechanical: follow ref ceiling so high speed is not rejected/clamped */
 #define SPD_JUMP_LIM_RPM         (100)
 #define SPD_JUMP_LIM_DIV         (4)
 #define SPD_JUMP_LIM_MIN_RPM     (60)
@@ -108,6 +108,15 @@ static uint16_t s_edge_dt_buf[SPD_EDGE_WINDOW];
 static uint32_t s_edge_dt_sum = 0u;
 static uint8_t s_edge_dt_index = 0u;
 static uint8_t s_edge_dt_count = 0u;
+
+/* 边沿测速事件暂存队列（16 项，3000rpm 下可缓冲约 26ms）：
+   ISR 单生产者写 s_pend_wr，后台单消费者写 s_pend_rd，读项完成后再推进读指针，免关中断 */
+#define SPD_PEND_DEPTH   (16u)
+#define SPD_PEND_MASK    (SPD_PEND_DEPTH - 1u)
+static uint32_t s_pend_tick[SPD_PEND_DEPTH];
+static uint8_t  s_pend_state[SPD_PEND_DEPTH];
+static volatile uint8_t s_pend_wr = 0u;
+static uint8_t s_pend_rd = 0u;
 
 /* tick rate = PWM carrier (jeoseq once per PWM) */
 #define SPD_TICK_HZ   ((uint32_t)BOARD_PWM_FREQ_KHZ * 1000u)
@@ -205,6 +214,8 @@ void BoardSpd_Reset(void)
   s_ref_ramp_rpm = 0;
   s_rpm_dirty = 0u;
   s_speed_sign = 1;
+  /* 丢弃复位前尚未消化的历史边沿，避免旧 dt 进入新窗口 */
+  s_pend_rd = s_pend_wr;
   Spd_ClearDtWindow();
 }
 
@@ -275,12 +286,17 @@ RAM_FN static void Spd_UpdateEdgePeriodMs(uint32_t dt_ticks)
   g_spd.edge_period_ms = (uint16_t)((dt_ticks * 21845u) >> 18);
 #elif (BOARD_PWM_FREQ_KHZ == 16u)
   g_spd.edge_period_ms = (uint16_t)(dt_ticks >> 4);
+#elif (BOARD_PWM_FREQ_KHZ == 24u)
+  /* /24 without a runtime divide: 21845/2^19 = 1/24 */
+  g_spd.edge_period_ms = (uint16_t)((dt_ticks * 21845u) >> 19);
 #else
   g_spd.edge_period_ms = (uint16_t)((dt_ticks * 1000u) / SPD_TICK_HZ);
 #endif
 }
 
-RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick)
+/* 实际边沿测速与扇区统计计算（与原版逐行一致）：在后台循环或 1ms 任务中执行，
+   dt_ticks 仍由边沿发生时刻捕获的 now_tick 计算，不受延后处理时间影响。 */
+static void Spd_ProcessEdge(uint8_t hall_state, uint32_t now_tick)
 {
   uint32_t dt_ticks;
 
@@ -348,6 +364,35 @@ RAM_FN void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick)
   s_last_edge_tick = now_tick;
   s_rpm_dirty = 1u;
   Spd_UpdateEdgePeriodMs(dt_ticks);
+}
+
+/* PWM ISR 内轻量入口：仅把边沿霍尔状态与精确时间戳写入无锁环形队列（约几十个周期），
+   把原来约 400 周期的测速窗口、EMA 与周期换算移出重拍中断。 */
+void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick)
+{
+  uint8_t wr = s_pend_wr;
+  uint8_t next_wr = (uint8_t)((wr + 1u) & SPD_PEND_MASK);
+
+  if (next_wr != s_pend_rd)
+  {
+    s_pend_tick[wr] = now_tick;
+    s_pend_state[wr] = hall_state;
+    s_pend_wr = next_wr;
+  }
+}
+
+/* 后台单消费者消化边沿队列：先取数并推进读指针，再执行测速统计（处理期间新到边沿仅追加队尾） */
+void BoardSpd_DrainEdges(void)
+{
+  while (s_pend_rd != s_pend_wr)
+  {
+    uint8_t rd = s_pend_rd;
+    uint32_t tick = s_pend_tick[rd];
+    uint8_t state = s_pend_state[rd];
+
+    s_pend_rd = (uint8_t)((rd + 1u) & SPD_PEND_MASK);
+    Spd_ProcessEdge(state, tick);
+  }
 }
 
 static void Spd_SelectWindow(uint32_t *sum_ticks, uint8_t *edge_count)
@@ -447,7 +492,11 @@ static void Spd_UpdateRpm(void)
 
 void BoardSpd_On1ms(void)
 {
-  uint32_t now_tick = g_board.jeoseq_count;
+  uint32_t now_tick;
+
+  /* 兜底消化一次边沿队列，确保 1ms 超时与转速更新读取到本毫秒全部边沿 */
+  BoardSpd_DrainEdges();
+  now_tick = g_board.jeoseq_count;
 
   Spd_UpdateRpm();
 

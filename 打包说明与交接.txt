@@ -1,0 +1,55 @@
+MD220QFN32FOC 完整迁移包（2026-12-30 当前版）
+================================================
+
+一、包内内容
+- Libraries、User：完整 MCU 固件源码。
+- MDK-ARM：Keil 工程、链接脚本、调试配置，以及当前已验证的 AXF/HEX/MAP。
+- PC_Tools/jlink_scope：当前新版 Web 调试工作台、桌面示波器、J-Link 与符号解析工具。
+- docs：现有调试、霍尔学习与烧录文档。
+- Web 工作台包含：实时示波器、16kHz 同步快照、子图拖出独立窗口、分组调参、Keil 编译/烧录按钮、FG 调试变量。
+- 固件包含当前转子电角度锁相 FG 实现。
+- 说明：此前中断的“一键霍尔自学习全流程可视化”改造不在本包中；包内保留现有霍尔学习、校准和补偿功能。
+
+二、另一台电脑需要安装的软件
+1. Python 3.12 x64（建议 python.org 官方版，安装时勾选 Add python.exe to PATH）。
+2. Keil MDK5，确保有 ARMCC V5.06 update 7 及 ARMCC/bin/fromelf.exe。
+   - 只使用 Web 查看页面不需要 Keil；但加载 AXF 变量符号、编译和烧录需要 Keil/fromelf。
+3. SEGGER J-Link 软件和 USB 驱动，需能找到 64 位 JLink_x64.dll。
+4. 建议使用 Chrome 或 Edge 浏览器。
+
+三、迁移后启动步骤
+1. 将 ZIP 完整解压到普通可写目录，例如 D:\FOC\MD220QFN32FOC-main。
+   不要直接在 ZIP 内运行，也不要只复制 web_static 或 web_server.py。
+2. 安装 Python 后，双击 PC_Tools\jlink_scope\setup_env.bat 安装 numpy/matplotlib。
+   也可手工执行：py -3 -m pip install -r PC_Tools\jlink_scope\requirements.txt
+3. 安装 Keil 和 J-Link，接好目标板供电、SWD 与 GND。
+4. 双击 PC_Tools\jlink_scope\start_web_scope.bat。
+5. 浏览器打开 http://127.0.0.1:8766，点击“连接 J-Link”。页面更新后按 Ctrl+F5 强刷。
+6. 在“工程”页可设置 UV4.exe 路径并执行增量编译、全部重建、烧录或编译并烧录。
+
+四、安装路径不一致时的配置
+- UV4.exe：优先在 Web“工程”页修改；也可设置环境变量 JSCOPE_UV4。
+- fromelf.exe：一般会自动搜索；自定义路径时设置环境变量 FROMELF_EXE。
+- JLink_x64.dll：一般会自动搜索；自定义路径时设置环境变量 JLINK_DLL。
+- Python：启动脚本会自动搜索；也可设置 PYTHON_EXE 为 python.exe 完整路径。
+- 工程和 AXF 默认按压缩包内的相对位置查找，不依赖旧电脑的 D:\project 路径。
+
+五、烧录与使用安全
+- 烧录前必须停机。Web 的“编译并烧录”会依次执行编译、停机、释放 J-Link、烧录校验和重新连接。
+- 默认烧录后保持停机；只有勾选“恢复原运行状态”才会恢复烧录前运行状态。
+- Keil 烧录必须使用 Erase Sectors（扇区擦除），严禁 Erase Full Chip（全片擦除）。
+- 霍尔自学习参数位于 0x08006E00 / 0x08006F00 两个 256B Flash 页，全片擦除会丢失。
+- Web 占用 J-Link 时，不要同时运行 Keil Debug、J-Scope、swd_cli.py 或其他 J-Link 工具。
+- 更换电机/霍尔线序的现有流程见 docs\新电机霍尔自学习与烧录操作手册.md。
+- 在“一键自学习”功能尚未完成前，仍需按现有分步流程操作，转子必须静止后再启动校准。
+
+六、为减小体积排除的内容
+- .git、.workbuddy、__pycache__、本机端点状态和历史备份文件。
+- Objects 下 .o/.d/.crf 等中间文件；保留 AXF、HEX，Listings 保留 MAP。
+- 历史 build/flash/J-Link 日志、临时 CSV/PNG、实验性一次性测试脚本。
+这些不影响固件编译、直接烧录、符号解析及 Web 工作台使用。
+
+七、验证方式
+- 离线后端自测：在 PC_Tools\jlink_scope 下执行 py -3 web_server.py --selftest --port 8877
+- 前端脚本语法：如已安装 Node.js，可执行 node --check web_static\workbench.js
+- 压缩包附带 SHA-256 文件，可用于传输后校验。

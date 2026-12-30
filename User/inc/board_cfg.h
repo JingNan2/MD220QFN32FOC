@@ -18,11 +18,14 @@
 /* ---- Stage gate ---- */
 #define APP_STAGE                 (5)
 
-/* IRQ placement:
- * BOARD_ISR_IN_RAM=1 (legacy full mode): every RAM_FN goes to SRAM (RAMCODE1).
- * BOARD_ISR_IN_RAM=0 (hybrid mode, current): bulk RAM_FN runs from Flash, while
- * RAM_HOT functions (current loop + SVM + angle interp + ADC ISR entry) still
- * run from zero-wait SRAM. This fits alongside the 1KB snapshot buffer in 4KB. */
+/* 中断代码分区（2026-12-30 实测后定版为纯 Flash 模式）：
+ * 当前 .sct 无 RW_IRAM2 段、函数无 RAM_HOT，代码全在 Flash 跑。
+ * 24kHz 重拍优化定版实测 3000rpm：普通拍中位 ~1391 cycles、边沿重拍峰值 ~1915 cycles
+ * （预算 2000，isr_ovf_cnt 增量为 0），总 SRAM 占 1176B（约 28.7%，含 80B 边沿队列）。
+ * 若日后做 A/B 试验想恢复 SRAM 热代码：给目标函数加回 RAM_HOT，并在
+ * HallFOC_MD220_ram.sct 里恢复 RW_IRAM2 段；BOARD_ISR_IN_RAM=1 同理需配合该段。
+ * 注意：24kHz 试验中 IL/霍尔放 RAM 曾出现转速/iq_ref 振荡，纯 Flash 配合冷路径瘦身与
+ * 测速延后处理可稳定消除重拍超时，优先维持纯 Flash 方案。 */
 #define BOARD_ISR_IN_RAM          (0)
 
 #if (BOARD_ISR_IN_RAM != 0)
@@ -99,7 +102,6 @@
                                    ((float)BOARD_PWM_FREQ_KHZ * 1000.0f))
 #define BOARD_CUR_KP_Q4           ((int32_t)(BOARD_CUR_KP_Q15_CNT * 16.0f * MOTOR_CUR_PI_SCALE + 0.5f))
 #define BOARD_CUR_KI_STEP_Q8      ((int32_t)(BOARD_CUR_KI_Q15_CNT_T * 256.0f * MOTOR_CUR_PI_SCALE + 0.5f))
-#define BOARD_CUR_KC_Q8_GAIN      (256 / (1 << MOTOR_CUR_KC_SHIFT))
 #define BOARD_PI_KC               Q15_PU(MOTOR_CUR_KC_PU)   /* speed PI anti-windup */
 #define BOARD_IL_PCT_MAX          PU16(MOTOR_MOD_MAX_PU)    /* 52428, 80% Us */
 /* Q16 coefficient numerator: divide by measured Udc ADC counts at 1 ms.
@@ -171,6 +173,11 @@
 #define BOARD_STOP_DETECT_RPM     ((int16_t)MOTOR_STOP_DETECT_RPM)
 #define BOARD_STOP_RAMP_MS        MOTOR_STOP_RAMP_MS
 
+/* 缺相保护参数映射（电流由 A 折算为 ADC 计数） */
+#define BOARD_PHASE_LOSS_CURR_K   ((int32_t)MOTOR_PHASE_LOSS_CURR_K)
+#define BOARD_PHASE_LOSS_MS       ((uint16_t)MOTOR_PHASE_LOSS_MS)
+#define BOARD_PHASE_LOSS_MIN_CNT  (MOTOR_A_TO_CNT(MOTOR_PHASE_LOSS_MIN_CURR_A))
+
 /*
  * Hall phase advance (continuous, speed dependent).
  * Calibration:
@@ -190,7 +197,7 @@
 
 #define BOARD_SYSCLK_HZ           (48000000u)
 #define BOARD_PWM_TIM_MHZ         (48u)
-/* 16 kHz carrier budget = 3000 cycles @48MHz (ISR budget check in board_adc.c) */
+/* carrier budget cycles = 48MHz / (BOARD_PWM_FREQ_KHZ*1kHz)：16kHz=3000，24kHz=2000 */
 #define BOARD_PWM_FREQ_KHZ        MOTOR_PWM_KHZ
 #define BOARD_PWM_DEADTIME_US     MOTOR_DEADTIME_US
 #define BOARD_PWM_ADC_TRG_DELTA   MOTOR_ADC_TRG_DELTA
@@ -254,5 +261,30 @@
 #define BOARD_UDC_OVP_REC_CNT     MOTOR_V_TO_CNT(MOTOR_UDC_OVP_REC_V)
 #define BOARD_UDC_LVP_CNT         MOTOR_V_TO_CNT(MOTOR_UDC_LVP_V)
 #define BOARD_UDC_LVP_REC_CNT     MOTOR_V_TO_CNT(MOTOR_UDC_LVP_REC_V)
+
+/* ---- FG 转速脉冲输出（PB3 / UART1_TX 复用脚） ---- */
+#define BOARD_FG_EN               (MOTOR_FG_EN)
+#define BOARD_FG_PPR              (MOTOR_FG_PPR)
+#define BOARD_FG_MIN_RPM          (MOTOR_FG_MIN_RPM)
+#define BOARD_FG_OPEN_DRAIN       (MOTOR_FG_OPEN_DRAIN)
+#define BOARD_FG_POS_LOCK_EN      (MOTOR_FG_POS_LOCK_EN)
+#define BOARD_FG_PHASE_Q16        ((uint16_t)(((uint32_t)(MOTOR_FG_PHASE_DEG10) * 65536u) / 3600u))
+#define BOARD_NVIC_PRIO_FG        (2u)
+
+#if (BOARD_FG_EN != 0) && (BOARD_FG_EN != 1)
+#error "MOTOR_FG_EN must be 0 or 1"
+#endif
+#if (BOARD_FG_PPR < 1u)
+#error "MOTOR_FG_PPR must be >= 1"
+#endif
+#if (BOARD_FG_MIN_RPM < 1)
+#error "MOTOR_FG_MIN_RPM must be >= 1"
+#endif
+#if (BOARD_FG_POS_LOCK_EN != 0) && (BOARD_FG_POS_LOCK_EN != 1)
+#error "MOTOR_FG_POS_LOCK_EN must be 0 or 1"
+#endif
+#if (MOTOR_FG_PHASE_DEG10 < 0) || (MOTOR_FG_PHASE_DEG10 > 3599)
+#error "MOTOR_FG_PHASE_DEG10 must be in 0..3599"
+#endif
 
 #endif /* __BOARD_CFG_H */

@@ -20,6 +20,7 @@ import struct
 import mimetypes
 import os
 import socket
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -33,6 +34,8 @@ from jlink_io import ScopeWorker, pack_blocks, estimate_rate_hz, find_jlink_dll
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, "web_static")
 DEFAULT_AXf = os.path.normpath(os.path.join(HERE, "..", "..", "MDK-ARM", "Objects", "HallFOC_MD220.axf"))
+DEFAULT_KEIL_PROJECT = os.path.normpath(os.path.join(HERE, "..", "..", "MDK-ARM", "HallFOC_MD220_optimized.uvprojx"))
+BUILD_CONFIG_FILE = os.path.join(HERE, ".web_build_config.json")
 ENDPOINT_FILE = os.path.join(HERE, ".web_endpoint.json")
 MAX_BUF = 120000
 MAX_GROUPS = 6
@@ -76,6 +79,7 @@ SNAP_SOURCES = [
     {"key": "angle",  "id": 14, "short": "angle",  "label": "电角度 q16",    "unit": "q16",  "scale": 1.0},
     {"key": "spd_fb", "id": 15, "short": "spd",    "label": "反馈转速 rpm",  "unit": "rpm",  "scale": 1.0},
     {"key": "hall_lost_ms", "id": 16, "short": "hlms", "label": "Hall超时确认计数ms", "unit": "ms", "scale": 1.0},
+    {"key": "fg",     "id": 17, "short": "FG",     "label": "FG电平(PB3)",   "unit": "0/1",  "scale": 1.0},
 ]
 
 SNAP_N = 128
@@ -245,8 +249,8 @@ HALL_ERR_TEXT = {
     11: "其他自学习或补偿任务正在占用中，请先取消/等待结束",
 }
 # Target command safety limits (keep in sync with MOTOR_SPD_REF_MAX_RPM / MOTOR_ISET_MAX_A in motor_param.h)
-SPD_REF_SAFE_MAX_RPM = 2000
-IQ_REF_SAFE_MAX_CNT = 409  # MOTOR_A_TO_CNT(1.0A) with 0.05ohm shunt, x10 gain, 5V/4095 ADC
+SPD_REF_SAFE_MAX_RPM = 20000  # match MOTOR_SPD_REF_MAX_RPM = 20000 in motor_param.h (rpm cap released)
+IQ_REF_SAFE_MAX_CNT = 819    # match MOTOR_ISET_MAX_A = 2.0A (409.6 counts/A, firmware clamps to BOARD_ISET_MAX_CNT)
 
 HALL_MODE_TEXT = {0: "关闭（仅手动改 s_step_map）", 1: "手转自学习（关桥拨转）", 2: "通电自动自学习"}
 
@@ -384,6 +388,281 @@ class ScopeView:
         self.last_seen = time.time()
 
 
+class KeilBuildManager:
+    """Background Keil UV4 build/flash jobs with motor and J-Link safety interlocks."""
+
+    ACTIONS = {
+        "build": ("build", False),
+        "rebuild": ("rebuild", False),
+        "flash": (None, True),
+        "build_flash": ("build", True),
+        "rebuild_flash": ("rebuild", True),
+    }
+
+    def __init__(self, scope):
+        self.scope = scope
+        self.lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._proc = None
+        self.config = self._load_config()
+        self.job = {
+            "running": False, "action": "", "stage": "空闲", "progress": 0.0,
+            "msg": "尚未执行构建任务", "log": "", "error": None,
+            "started_ts": 0.0, "finished_ts": 0.0, "success": None,
+        }
+
+    @staticmethod
+    def _detect_uv4():
+        candidates = [
+            os.environ.get("JSCOPE_UV4", ""),
+            r"D:\Soft\Keil\Keil_v5\UV4\UV4.exe",
+            r"C:\Keil_v5\UV4\UV4.exe",
+            r"C:\Keil\UV4\UV4.exe",
+        ]
+        for p in candidates:
+            if p and os.path.isfile(p):
+                return os.path.normpath(p)
+        return candidates[1]
+
+    def _load_config(self):
+        cfg = {
+            "uv4": self._detect_uv4(),
+            "project": DEFAULT_KEIL_PROJECT,
+            "target": "HallFOC_MD220",
+            "timeout_s": 180,
+        }
+        try:
+            with open(BUILD_CONFIG_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            for k in cfg:
+                if saved.get(k) is not None:
+                    cfg[k] = saved[k]
+        except Exception:
+            pass
+        return cfg
+
+    def _save_config(self):
+        try:
+            with open(BUILD_CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.config, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def status(self):
+        with self.lock:
+            out = copy.deepcopy(self.job)
+            out["config"] = copy.deepcopy(self.config)
+            return out
+
+    def is_running(self):
+        with self.lock:
+            return bool(self.job["running"])
+
+    def _set(self, stage=None, progress=None, msg=None, **extra):
+        with self.lock:
+            if stage is not None:
+                self.job["stage"] = str(stage)
+            if progress is not None:
+                self.job["progress"] = max(0.0, min(1.0, float(progress)))
+            if msg is not None:
+                self.job["msg"] = str(msg)
+            for k, v in extra.items():
+                self.job[k] = v
+
+    def _append_log(self, text):
+        if not text:
+            return
+        with self.lock:
+            self.job["log"] = (self.job.get("log", "") + str(text))[-24000:]
+
+    def update_config(self, args):
+        if self.is_running():
+            raise RuntimeError("构建任务运行中，不能修改 Keil 配置")
+        cfg = dict(self.config)
+        for k in ("uv4", "project", "target"):
+            if args.get(k) is not None:
+                cfg[k] = str(args[k]).strip()
+        if args.get("timeout_s") is not None:
+            cfg["timeout_s"] = max(20, min(600, int(args["timeout_s"])))
+        if not os.path.isfile(cfg["uv4"]):
+            raise FileNotFoundError("UV4.exe 不存在: " + cfg["uv4"])
+        if not os.path.isfile(cfg["project"]):
+            raise FileNotFoundError("Keil 工程不存在: " + cfg["project"])
+        if not cfg["project"].lower().endswith(".uvprojx"):
+            raise ValueError("工程文件必须是 .uvprojx")
+        if not cfg["target"]:
+            raise ValueError("Keil Target 名称不能为空")
+        self.config = cfg
+        self._save_config()
+        return self.status()
+
+    def cancel(self):
+        self._cancel.set()
+        with self.lock:
+            p = self._proc
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        self._set(msg="正在取消当前构建任务…")
+        return {"cancel_requested": True}
+
+    def start(self, action, args):
+        if action not in self.ACTIONS:
+            raise ValueError("未知构建动作: " + action)
+        if self.is_running():
+            raise RuntimeError("已有编译/烧录任务正在运行")
+        if any(args.get(k) is not None for k in ("uv4", "project", "target", "timeout_s")):
+            self.update_config(args)
+        cfg = self.config
+        if not os.path.isfile(cfg["uv4"]):
+            raise FileNotFoundError("UV4.exe 不存在，请在工程页配置: " + cfg["uv4"])
+        if not os.path.isfile(cfg["project"]):
+            raise FileNotFoundError("Keil 工程不存在: " + cfg["project"])
+        self._cancel.clear()
+        with self.lock:
+            self.job = {
+                "running": True, "action": action, "stage": "准备", "progress": 0.02,
+                "msg": "正在启动 Keil 任务", "log": "", "error": None,
+                "started_ts": time.time(), "finished_ts": 0.0, "success": None,
+            }
+        t = threading.Thread(target=self._run, args=(action, bool(args.get("restore_run", False))),
+                             name="KeilBuildJob", daemon=True)
+        t.start()
+        return self.status()
+
+    @staticmethod
+    def _decode_output(raw):
+        if not raw:
+            return ""
+        for enc in ("utf-8", "mbcs", "gb18030"):
+            try:
+                return raw.decode(enc)
+            except Exception:
+                pass
+        return raw.decode("utf-8", errors="replace")
+
+    def _run_uv4(self, mode):
+        cfg = self.config
+        project = os.path.normpath(cfg["project"])
+        workdir = os.path.dirname(project)
+        log_name = "web_flash.log" if mode == "flash" else "web_build.log"
+        flag = {"build": "-b", "rebuild": "-r", "flash": "-f"}[mode]
+        cmd = [cfg["uv4"], "-j0", flag, os.path.basename(project),
+               "-t" + cfg["target"], "-o", log_name]
+        self._append_log("\n> " + " ".join(cmd) + "\n")
+        p = subprocess.Popen(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with self.lock:
+            self._proc = p
+        deadline = time.time() + float(cfg.get("timeout_s", 180))
+        try:
+            while p.poll() is None:
+                if self._cancel.is_set():
+                    p.terminate()
+                    raise RuntimeError("用户取消了 Keil 任务")
+                if time.time() > deadline:
+                    p.terminate()
+                    raise TimeoutError("Keil %s 超时（%ss）" % (mode, cfg.get("timeout_s", 180)))
+                time.sleep(0.2)
+            out, _ = p.communicate(timeout=5)
+            rc = p.returncode
+        finally:
+            with self.lock:
+                self._proc = None
+        log_path = os.path.join(workdir, log_name)
+        try:
+            with open(log_path, "rb") as f:
+                log_text = self._decode_output(f.read())
+        except OSError:
+            log_text = ""
+        if not log_text:
+            log_text = self._decode_output(out)
+        self._append_log(log_text + ("\n[UV4 exit code %s]\n" % rc))
+        low = log_text.lower()
+        if mode == "flash":
+            bad = any(x in low for x in ("failed", "error:", "cannot", "no cortex-m", "could not"))
+            good = ("verify ok" in low or "programming done" in low) and "flash load finished" in low
+            if rc != 0 or bad or not good:
+                raise RuntimeError("烧录失败（UV4 exit=%s），请查看日志" % rc)
+            return "烧录完成：Erase / Programming / Verify OK"
+        if rc not in (0, 1) or "0 error(s)" not in low:
+            raise RuntimeError("编译失败（UV4 exit=%s），请查看日志" % rc)
+        warn = "0 warning(s)" not in low
+        return "编译通过" + ("（有警告）" if warn else "（0 Error / 0 Warning）")
+
+    def _stop_for_flash(self):
+        s = self.scope
+        if not s.is_connected():
+            s.cmd_connect({"_from_build": True})
+        prev = s.cmd_read({"names": ["run_req", "spd_ref"], "_from_build": True})
+        if "run_req" in s.symbols_info:
+            s.cmd_write({"name": "run_req", "value": 0, "_from_build": True})
+        deadline = time.time() + 10.0
+        last = {}
+        while time.time() < deadline:
+            if self._cancel.is_set():
+                raise RuntimeError("用户取消了烧录前停机")
+            names = [n for n in ("g_board.moe_on", "g_spd.speed_fb_rpm") if n in s.symbols_info]
+            last = s.cmd_read({"names": names, "_from_build": True}) if names else {}
+            moe = int(last.get("g_board.moe_on", 0) or 0)
+            rpm = abs(int(last.get("g_spd.speed_fb_rpm", 0) or 0))
+            if moe == 0 and rpm <= 20:
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("等待电机停稳超时，已取消烧录：%s" % last)
+        s.cmd_stop({"_from_build": True})
+        s.cmd_disconnect({"_from_build": True})
+        return prev
+
+    def _run(self, action, restore_run):
+        build_mode, do_flash = self.ACTIONS[action]
+        released = False
+        previous = {}
+        try:
+            if build_mode:
+                self._set("编译中", 0.12, "Keil 正在%s，期间可继续观察波形" % ("全部重建" if build_mode == "rebuild" else "增量编译"))
+                msg = self._run_uv4(build_mode)
+                self._set("编译完成", 0.48 if do_flash else 1.0, msg)
+            if do_flash:
+                self._set("停机准备", 0.54, "正在停止电机、等待停稳并释放 J-Link")
+                previous = self._stop_for_flash()
+                released = True
+                self._set("烧录中", 0.68, "正在擦除、编程并校验 Flash，请勿断电")
+                msg = self._run_uv4("flash")
+                self._set("烧录完成", 0.86, msg)
+                time.sleep(0.8)
+                self._set("恢复连接", 0.92, "正在重载 AXF 符号并重连 J-Link")
+                self.scope.cmd_load_symbols({"path": self.scope.axf_path, "_from_build": True})
+                self.scope.cmd_connect({"_from_build": True})
+                released = False
+                if restore_run and int(previous.get("run_req", 0) or 0):
+                    spd = int(previous.get("spd_ref", 0) or 0)
+                    if "spd_ref" in self.scope.symbols_info:
+                        self.scope.cmd_write({"name": "spd_ref", "value": spd, "_from_build": True})
+                    self.scope.cmd_write({"name": "run_req", "value": 1, "_from_build": True})
+                    self._append_log("\n已按用户选择恢复原运行状态：spd_ref=%d, run_req=1\n" % spd)
+                self._set("完成", 1.0, "编译烧录完成，符号已刷新、J-Link 已重连" + ("，电机已恢复运行" if restore_run and previous.get("run_req") else ""), success=True)
+            else:
+                self._set("完成", 1.0, self.job.get("msg") or "编译完成", success=True)
+        except Exception as e:
+            self._append_log("\n[任务失败] %s: %s\n" % (type(e).__name__, e))
+            self._set("失败", msg=str(e), error=str(e), success=False)
+            if released:
+                try:
+                    self.scope.cmd_load_symbols({"path": self.scope.axf_path, "_from_build": True})
+                    self.scope.cmd_connect({"_from_build": True})
+                    released = False
+                    self._append_log("失败后已尝试重载符号并恢复 J-Link 连接。\n")
+                except Exception as reconnect_err:
+                    self._append_log("自动重连失败：%s\n" % reconnect_err)
+        finally:
+            with self.lock:
+                self.job["running"] = False
+                self.job["finished_ts"] = time.time()
+
+
 class WebScope:
     def __init__(self, ai_auto=False, default_dll=None):
         self.lock = threading.RLock()
@@ -410,6 +689,9 @@ class WebScope:
             "started_ts": 0.0, "finished_ts": 0.0,
         }
         self._comp_cancel = threading.Event()
+
+        # Keil build/flash jobs (safe motor stop + J-Link release + reconnect)
+        self.build_manager = KeilBuildManager(self)
 
         # live sample storage (lockstep lists + global row epoch/counters)
         self.epoch = 1
@@ -650,6 +932,7 @@ class WebScope:
                 "epoch": self.epoch,
                 "n_symbols": len(self.symbols_info),
                 "axf": self.axf_path if hasattr(self, "axf_path") else DEFAULT_AXf,
+                "build_running": self.build_manager.is_running(),
             }
 
     # ---------------- core command implementation (no Flask/UI popup) ----------------
@@ -675,9 +958,24 @@ class WebScope:
             raise PermissionError("AI AUTO 调试开关未开启：AI 不能写入电机/调试变量。可在网页顶栏打开「AI AUTO 调试」。")
         if cmd == "hall_learn_action" and source == "ai" and not self.ai_auto:
             raise PermissionError("AI AUTO 调试开关未开启：AI 不能执行霍尔自学习/补偿写入。可在网页顶栏打开「AI AUTO 调试」。")
+        if cmd in ("build_start", "build_cancel") and source == "ai" and not self.ai_auto:
+            raise PermissionError("AI AUTO 调试开关未开启：AI 不能执行编译/烧录任务。")
+
+        if self.build_manager.is_running() and cmd in (
+                "connect", "disconnect", "start", "stop", "read", "write", "snapshot",
+                "snap_capture", "arm_trigger", "hall_learn_action"):
+            raise RuntimeError("Keil 编译/烧录任务运行中，暂不能执行硬件读写或连接操作")
 
         if cmd == "clear_wave":
             return self._clear_buffers_only()
+        if cmd == "build_status":
+            return self.build_manager.status()
+        if cmd == "build_config":
+            return self.build_manager.update_config(args)
+        if cmd == "build_start":
+            return self.build_manager.start(str(args.get("action") or "build_flash"), args)
+        if cmd == "build_cancel":
+            return self.build_manager.cancel()
 
         vid = self.normalize_view_id(args.get("view_id", "main"))
 
@@ -687,8 +985,8 @@ class WebScope:
                 sub_cmd = step.get("cmd")
                 sub_args = dict(step.get("args") or {})
                 sub_args.setdefault("view_id", vid)
-                if source == "ai" and sub_cmd in ("write", "hall_learn_action") and not self.ai_auto:
-                    raise PermissionError("batch 第 %d 步 write 被拒绝：AI AUTO 未开启" % (i + 1))
+                if source == "ai" and sub_cmd in ("write", "hall_learn_action", "build_start", "build_cancel") and not self.ai_auto:
+                    raise PermissionError("batch 第 %d 步 %s 被拒绝：AI AUTO 未开启" % (i + 1, sub_cmd))
                 r = self.execute(sub_cmd, sub_args, source=source, client_ip=client_ip)
                 results.append({"cmd": sub_cmd, "result": r})
             if source == "ai" and not args.get("_no_note"):
@@ -729,7 +1027,62 @@ class WebScope:
             return self.cmd_replay(args, vid=vid)
         if cmd == "back_to_live":
             return self.cmd_back_to_live(args, vid=vid)
+        if cmd == "clone_view":
+            return self.cmd_clone_view(args, vid=vid)
         raise ValueError("未知指令: " + cmd)
+
+    def cmd_clone_view(self, args, vid="main"):
+        """Clone a whole view or selected plot groups into a popup window.
+
+        Optionally detach the selected groups from the source view. Replay data is
+        cloned as well, so dragging a frozen snapshot preserves the exact waveform.
+        """
+        src = self._view(args.get("source_view") or vid)
+        target = self.normalize_view_id(args.get("target_view") or "")
+        if target == "main":
+            raise ValueError("拖出示波器必须指定非 main 的目标视图")
+        groups = args.get("groups")
+        wanted = None
+        if groups:
+            wanted = set(max(1, min(MAX_GROUPS, int(g))) for g in groups)
+        with self.lock:
+            nv = ScopeView(src.win_s)
+            nv.channels = copy.deepcopy(src.channels)
+            nv.group_titles = dict(src.group_titles)
+            nv.disp_mode = src.disp_mode
+            nv.mode = src.mode
+            nv.replay = copy.deepcopy(src.replay)
+            nv.replay_note = src.replay_note
+            nv.live_channels_backup = copy.deepcopy(src.live_channels_backup)
+            nv.live_titles_backup = dict(src.live_titles_backup)
+            if wanted is not None:
+                nv.channels = [c for c in nv.channels if int(c.get("group", 1)) in wanted]
+                nv.group_titles = {g: t for g, t in nv.group_titles.items() if int(g) in wanted}
+                nv.live_channels_backup = [c for c in nv.live_channels_backup if int(c.get("group", 1)) in wanted]
+                nv.live_titles_backup = {g: t for g, t in nv.live_titles_backup.items() if int(g) in wanted}
+                if nv.replay:
+                    tt, data, choices = nv.replay
+                    keep = set(c["name"] for c in nv.channels)
+                    nv.replay = (tt, {n: v for n, v in data.items() if n in keep}, choices)
+                if args.get("detach"):
+                    src.channels = [c for c in src.channels if int(c.get("group", 1)) not in wanted]
+                    src.group_titles = {g: t for g, t in src.group_titles.items() if int(g) not in wanted}
+                    src.live_channels_backup = [c for c in src.live_channels_backup if int(c.get("group", 1)) not in wanted]
+                    src.live_titles_backup = {g: t for g, t in src.live_titles_backup.items() if int(g) not in wanted}
+                    if src.replay:
+                        tt, data, choices = src.replay
+                        removed = set(c["name"] for c in nv.channels)
+                        src.replay = (tt, {n: v for n, v in data.items() if n not in removed}, choices)
+                    if not src.channels and not src.live_channels_backup:
+                        src.mode = "live"
+                        src.replay = None
+                        src.replay_note = ""
+            self.views[target] = nv
+            if self.is_sampling() and not self._active_live_names():
+                self.cmd_stop({})
+            else:
+                self._ensure_union_sampling()
+        return {"view_id": target, "channels": self.channel_list_view(nv.channels), "detached": bool(args.get("detach"))}
 
     def n_symbols_or_zero(self):
         return len(self.symbols_info)
@@ -1546,7 +1899,7 @@ class WebScope:
     def _stop_reason_text(sr):
         return {0: "无", 1: "软件过流", 2: "过流自动重试超限", 3: "母线过压", 4: "母线欠压",
                 5: "堵转保护", 6: "硬件过流锁定", 7: "零速停机(给定<=0触发刹车停机)",
-                8: "校准模式停止"}.get(int(sr), "未知(%d)" % int(sr))
+                8: "校准模式停止", 9: "缺相保护"}.get(int(sr), "未知(%d)" % int(sr))
 
     def _job_ud_fine(self, p, prog0, prog1, base_comp, adv_save):
         target_rpm = max(150, min(1500, int(p.get("ud_rpm", 600))))
@@ -1973,7 +2326,7 @@ class WebScope:
                 pass
         missing = [n for n in need_syms if n not in self.symbols_info]
         if missing:
-            raise RuntimeError("当前固件缺少 16kHz 快照符号（%s），请先烧录带快照的新固件。" % ", ".join(missing[:3]))
+            raise RuntimeError("当前固件未启用 16kHz 快照（缺少符号 %s）。请将 motor_param.h 中 MOTOR_SNAP_EN 设为 1 重新编译烧录。" % ", ".join(missing[:3]))
         if not self.is_connected():
             self.cmd_connect({"speed_khz": 8000})
 
@@ -2247,6 +2600,9 @@ class WebScope:
             }
 
     def motor_status(self, force=False):
+        if self.build_manager.is_running():
+            st = self.build_manager.status()
+            return {"connected": False, "build_busy": True, "build_stage": st.get("stage"), "build_msg": st.get("msg")}
         if not self.is_connected():
             return {"connected": False}
         now = time.time()
@@ -2254,8 +2610,10 @@ class WebScope:
             return getattr(self, "_motor_cache", {})
         names = [n for n in ("spd_ref", "run_req", "g_board.moe_on", "g_spd.speed_fb_rpm",
                              "fault_code", "stop_reason", "fault_flags", "g_board.udc_raw",
+                             "phase_loss_ms", "phase_loss_phase",
                              "decouple_user_en", "g_il.decouple_en", "g_il.ud_ff", "g_il.uq_ff",
-                             "g_il.ud_q15", "g_il.uq_q15")
+                             "g_il.ud_q15", "g_il.uq_q15",
+                             "iq_ref", "spd_en", "g_il.iq", "g_il.iq_ref")
                  if n in self.symbols_info]
         vals = {}
         if names:
@@ -2593,6 +2951,16 @@ def main():
                 bl = http_post("/api/ui", {"cmd": "back_to_live", "args": {"view_id": "subA"}})
                 assert bl["ok"] and http_get("/api/state?view=subA")["result"]["channels"][0]["name"] == "g_il.iq"
             print("Multi-view selftest OK")
+
+            # Popup clone/detach and build-manager offline status tests
+            r = http_post("/api/ui", {"cmd": "clone_view", "args": {
+                "source_view": "subA", "target_view": "popupTest", "groups": [1], "detach": True}})
+            assert r["ok"] and r["result"]["detached"], r
+            assert http_get("/api/state?view=subA")["result"]["channels"] == []
+            assert http_get("/api/state?view=popupTest")["result"]["channels"][0]["name"] == "g_il.iq"
+            bs = http_post("/api/ui", {"cmd": "build_status", "args": {}})
+            assert bs["ok"] and not bs["result"]["running"] and bs["result"]["config"]["target"], bs
+            print("Popup clone + build status selftest OK")
 
             # pure-function snapshot ring reorder & exact 62.5us timebase test
             slots_t = [{"key": "snap.c%d" % c, "short": "c%d" % c, "label": "c%d" % c, "unit": "A", "scale": 1.0} for c in range(4)]

@@ -54,8 +54,11 @@ void BoardSpd_RebuildHallMap(void);
 void BoardSpd_Reset(void);
 /* After handoff: seed speed feedback and integrator to avoid an iq hole. */
 void BoardSpd_Seed(int16_t rpm_feedback, int16_t iq_seed);
-/* Hall state change; now_tick = g_board.jeoseq_count (PWM rate). */
+/* Hall state change; now_tick = g_board.jeoseq_count (PWM rate).
+   ISR 内仅入队（几周期完成），实际测速统计在后台/1ms 由 DrainEdges 完成。 */
 void BoardSpd_OnHallEdge(uint8_t hall_state, uint32_t now_tick);
+/* 在后台循环和 1ms 任务开头调用，消化 ISR 暂存的霍尔边沿。 */
+void BoardSpd_DrainEdges(void);
 /* Timeout / rpm update, call every 1 ms. */
 void BoardSpd_On1ms(void);
 /* Speed PI period (10 ms). enable=0 holds iq_cmd=0 and resets the PI. */

@@ -2,6 +2,7 @@
 #define __BOARD_ADC_H
 
 #include <stdint.h>
+#include "motor_param.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,7 +50,10 @@ void BoardAdc_CaptureOffset(void);
 #define BOARD_SNAP_SRC_ANGLE_Q16 (14u) /* control electrical angle q16 (dbg_angle_q16) */
 #define BOARD_SNAP_SRC_SPD_FB    (15u) /* filtered speed feedback rpm (g_spd.speed_fb_rpm) */
 #define BOARD_SNAP_SRC_HALL_LOST_MS (16u) /* g_dbg_hall_lost_ms 1ms confirm counter */
+#define BOARD_SNAP_SRC_FG           (17u) /* FG output pin level on PB3 (0 or 1) */
 
+/* 快照开关统一在 motor_param.h 的 MOTOR_SNAP_EN 配置：0=不定义任何快照变量 */
+#if (MOTOR_SNAP_EN != 0)
 extern volatile int16_t  g_snap_data[BOARD_SNAP_N * BOARD_SNAP_CH];
 extern volatile uint8_t  g_snap_state;
 extern volatile uint8_t  g_snap_cmd;
@@ -63,6 +67,7 @@ extern volatile uint16_t g_snap_wr;
 extern volatile uint16_t g_snap_filled;
 extern volatile uint16_t g_snap_post;
 extern volatile uint16_t g_snap_seq;
+#endif
 
 #ifdef __cplusplus
 }

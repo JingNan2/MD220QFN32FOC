@@ -10,11 +10,14 @@
 #include "board_isrtim.h"
 #include "board_il.h"
 #include "board_spd.h"
+#include "board_fg.h"
 #include "app_stage.h"
 #include "ys32md220.h"
 
+#if (MOTOR_SNAP_EN != 0)
 extern volatile uint8_t hall_raw_state;
 extern volatile uint16_t g_dbg_hall_lost_ms;
+#endif
 
 #if (BOARD_ADC_OFFSET_SAMPLES != 256u)
 #error "BoardAdc_CaptureOffset is hard-wired to 256 samples (>>8)"
@@ -97,7 +100,7 @@ void BoardAdc_Init(void)
   BoardAdc_ConfigIrq();
 }
 
-RAM_HOT static void Adc_ReadInjected(void)
+static __forceinline void Adc_ReadInjected(void)
 {
   g_board.udc_raw = (uint16_t)ADC->JDR3;
   g_board.iu_raw = (uint16_t)ADC->JDR4;
@@ -105,7 +108,7 @@ RAM_HOT static void Adc_ReadInjected(void)
   g_board.jeoseq_count++;
 }
 
-RAM_HOT static void Adc_UpdateCurrents(void)
+static __forceinline void Adc_UpdateCurrents(void)
 {
   int16_t iu;
   int16_t iv;
@@ -128,7 +131,8 @@ RAM_HOT static void Adc_UpdateCurrents(void)
 
 /* ---- 16 kHz synchronous snapshot buffer (4 ch x 128 int16 = 1024 B ZI) ----
  * Uninitialized on purpose -> stays ZI so 2KB is not copied from Flash.
- * Code runs from Flash (BOARD_ISR_IN_RAM=0); cost while idle is a few cycles. */
+ * MOTOR_SNAP_EN=0 时整段不编译（含 ISR 采样），彻底释放约 1058B SRAM。 */
+#if (MOTOR_SNAP_EN != 0)
 volatile int16_t  g_snap_data[BOARD_SNAP_N * BOARD_SNAP_CH];
 volatile uint8_t  g_snap_state = BOARD_SNAP_ST_IDLE;
 volatile uint8_t  g_snap_cmd = BOARD_SNAP_CMD_NONE;
@@ -173,6 +177,7 @@ static int16_t Snap_ReadSrc(uint16_t src)
     case BOARD_SNAP_SRC_ANGLE_Q16: return (int16_t)dbg_angle_q16;
     case BOARD_SNAP_SRC_SPD_FB:    return (int16_t)g_spd.speed_fb_rpm;
     case BOARD_SNAP_SRC_HALL_LOST_MS: return (int16_t)g_dbg_hall_lost_ms;
+    case BOARD_SNAP_SRC_FG:        return ((GPIOB->IDR & GPIO_Pin_3) != 0u) ? 1 : 0;
     default:                     return g_board.iu;
   }
 }
@@ -310,13 +315,14 @@ static void Snap_IsrTick(void)
     }
   }
 }
+#endif /* MOTOR_SNAP_EN */
 
 #if (BOARD_ISR_STATS_ENABLE != 0)
-RAM_HOT static void Adc_TrackBudget(uint16_t start_tick)
+static __forceinline void Adc_TrackBudget(uint16_t start_tick)
 {
   uint16_t cycles;
 
-  cycles = BoardIsrTim_Delta(start_tick, BoardIsrTim_Cnt());
+  cycles = (uint16_t)((uint16_t)TIM14->CNT - start_tick);
   g_board.isr_cyc_last = cycles;
   if (cycles > g_board.isr_cyc_max)
   {
@@ -333,7 +339,8 @@ RAM_HOT static void Adc_TrackBudget(uint16_t start_tick)
 }
 #endif
 
-RAM_HOT void BoardAdc_IRQHandler(void)
+/* ISR 壳层回 Flash 运行：内部调用角度/霍尔任务本就在 Flash，省去 RAM 段与 2 个跨区跳板（省 180B SRAM） */
+void BoardAdc_IRQHandler(void)
 {
 #if (BOARD_ISR_STATS_ENABLE != 0)
   uint16_t start_tick;
@@ -345,17 +352,20 @@ RAM_HOT void BoardAdc_IRQHandler(void)
   }
 
 #if (BOARD_ISR_STATS_ENABLE != 0)
-  /* TIM14 free-run @ SYSCLK: 1 count = 1 CPU cycle (~20.8 ns) */
-  start_tick = BoardIsrTim_Cnt();
+  /* TIM14 free-run @ SYSCLK: 1 count = 1 CPU cycle (~20.8 ns)，直接内联读寄存器省函数调用 */
+  start_tick = (uint16_t)TIM14->CNT;
 #endif
 
   Adc_ReadInjected();
+  /* 读完本拍转换结果后立即清 JEOSEQ 标志：避免长中断尚未结束时下一拍 ADC 完成事件叠加丢失 */
+  ADC->SR &= ~(uint32_t)(ADC_FLAG_JEOC | ADC_FLAG_JEOSEQ | ADC_FLAG_JSTRT);
   Adc_UpdateCurrents();
   AppStage_OnPwmTick();
 
-  ADC->SR &= ~(uint32_t)(ADC_FLAG_JEOC | ADC_FLAG_JEOSEQ | ADC_FLAG_JSTRT);
-
+  BoardFg_OnPwmAngle(dbg_angle_q16);
+#if (MOTOR_SNAP_EN != 0)
   Snap_IsrTick();
+#endif
 
 #if (BOARD_ISR_STATS_ENABLE != 0)
   Adc_TrackBudget(start_tick);

@@ -20,11 +20,15 @@ typedef enum
   FAULT_RETRY_LIMIT,/* too many OCP re-enable attempts */
   FAULT_OVP,        /* reserved (not implemented on this board) */
   FAULT_LVP,        /* reserved */
-  FAULT_STALL       /* reserved */
+  FAULT_STALL,      /* 堵转保护 */
+  FAULT_PHASE_LOSS  /* 缺相保护（1 相断开或 2/3 相全断） */
 } FaultCode_t;
 
 extern volatile uint8_t  fault_code;
 extern volatile uint16_t fault_flags;
+/* 缺相保护观测：ms=当前连续满足窗口计数（动作后保持窗口值），phase=0 U相 / 1 V相 / 2 W相 / 3 多相全断近零电流 / 0xFF 无 */
+extern volatile uint16_t phase_loss_ms;
+extern volatile uint8_t  phase_loss_phase;
 
 /* 角度源/模式：0=正常霍尔启动，1=模拟角度 Iq 强拖校准（启动时锁存）。 */
 extern volatile uint8_t  angle_mode;

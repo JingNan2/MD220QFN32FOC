@@ -63,8 +63,7 @@ static uint8_t  s_col_last = 0u;
 static int8_t   s_col_dir_sign = 1;
 static uint8_t  s_col_hand_hook = 0u;
 static uint32_t s_col_prev_tick = 0u;
-
-static uint8_t Hall_IsAdjacent(uint8_t a, uint8_t b)
+static __forceinline uint8_t Hall_IsAdjacent(uint8_t a, uint8_t b)
 {
   uint8_t diff = (uint8_t)(a ^ b);
   return ((diff == 1u) || (diff == 2u) || (diff == 4u)) ? 1u : 0u;
@@ -504,7 +503,7 @@ void BoardHall_Init(void)
   BoardHall_Poll();
 }
 
-RAM_FN void BoardHall_Poll(void)
+void BoardHall_Poll(void)
 {
   uint8_t u;
   uint8_t v;

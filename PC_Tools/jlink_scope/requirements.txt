@@ -1,0 +1,3 @@
+# Web workbench: numpy is required. matplotlib is used by desktop/analysis tools.
+numpy>=1.24,<3
+matplotlib>=3.7,<4

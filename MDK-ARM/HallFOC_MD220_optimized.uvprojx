@@ -424,6 +424,11 @@
               <FilePath>..\User\src\board_uart.c</FilePath>
             </File>
             <File>
+              <FileName>board_fg.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\User\src\board_fg.c</FilePath>
+            </File>
+            <File>
               <FileName>app_stage.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\User\src\app_stage.c</FilePath>

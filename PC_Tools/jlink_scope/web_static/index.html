@@ -151,6 +151,7 @@
 
   @media (max-width: 1000px) { .layout { flex-direction: column; height: auto; } .sidebar { width: 100%; min-width: 0; } .col-splitter { display: none; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
+<link rel="stylesheet" href="/static/workbench.css">
 </head>
 <body>
 
@@ -250,7 +251,7 @@
     <div class="card-sec">
       <div class="sec-h"><span>3. 电机控制（SWD 直写）</span></div>
       <div class="form-row" style="margin-top:0">
-        <span class="muted">spd_ref:</span><input id="spdIn" value="1600" title="目标转速安全上限由固件宏 MOTOR_SPD_REF_MAX_RPM 限制（默认 2000 rpm）" style="width:80px">
+        <span class="muted">spd_ref:</span><input id="spdIn" value="1600" title="目标转速上限宏 MOTOR_SPD_REF_MAX_RPM 已放开至 20000 rpm，实际最高转速由母线电压/反电动势决定" style="width:80px">
         <button onclick="writeMotor('spd_ref', Number(document.getElementById('spdIn').value))">写入转速</button>
         <button onclick="writeMotor('run_req', 1)" class="primary">启动</button>
         <button onclick="writeMotor('run_req', 0)" class="danger">停机</button>
@@ -260,7 +261,32 @@
         <button onclick="quickSpd(1000)">1000rpm</button>
         <button onclick="quickSpd(1600)">1600rpm</button>
         <button onclick="quickSpd(2000)">2000rpm</button>
-        <span class="muted" style="font-size:12px" title="固件宏 MOTOR_SPD_REF_MAX_RPM 限制，超过自动钳回上限">(安全限幅 ≤2000rpm)</span>
+        <button onclick="quickSpd(3000)">3000rpm</button>
+        <span class="muted" style="font-size:12px" title="固件宏 MOTOR_SPD_REF_MAX_RPM 限制，超过自动钳回上限">(≤3000rpm)</span>
+      </div>
+      <div class="form-row" style="align-items:center">
+        <span class="muted">模式:</span>
+        <span id="modeLabel" style="font-size:12px;font-weight:600;min-width:110px">--</span>
+        <button style="padding:2px 8px;font-size:12px" onclick="switchMode(0)" title="手动电流模式 spd_en=0：iq 直接由 iq_ref 给定，不受速度环调节">手动电流</button>
+        <button style="padding:2px 8px;font-size:12px" onclick="switchMode(1)" title="速度闭环 spd_en=1：速度环按 spd_ref 自动计算 iq（手动 iq_ref 不生效）">速度闭环</button>
+      </div>
+      <div class="form-row" style="align-items:center">
+        <span class="muted">iq_ref:</span>
+        <input id="iqIn" type="number" value="120" step="10" style="width:76px" oninput="updIqAmps()" title="手动电流给定 iq_ref（counts），409.6 counts ≈ 1A；固件上限 ±819（约 ±2A）。仅在 spd_en=0 手动电流模式下生效">
+        <span class="muted" id="iqAmps" style="font-size:12px;min-width:56px">≈0.29A</span>
+        <button onclick="writeMotor('iq_ref', Number(document.getElementById('iqIn').value))">写入 iq</button>
+        <button onclick="applyManualIq()" class="primary" title="写入 iq_ref 并把 spd_en 置 0 切到手动电流模式">手动给定生效</button>
+      </div>
+      <div class="form-row" style="align-items:center;margin-top:0">
+        <input id="iqSlider" type="range" min="-819" max="819" step="10" value="120" style="flex:1;width:100%" oninput="document.getElementById('iqIn').value=this.value;updIqAmps();" onchange="writeMotor('iq_ref', Number(this.value))" title="拖动实时写入 iq_ref（松手生效）；负值为反向转矩/刹车方向">
+      </div>
+      <div class="btn-row">
+        <button onclick="quickIq(120)">0.29A</button>
+        <button onclick="quickIq(200)">0.49A</button>
+        <button onclick="quickIq(250)">0.61A</button>
+        <button onclick="quickIq(400)">0.98A</button>
+        <button onclick="quickIq(600)">1.47A</button>
+        <span class="muted" style="font-size:12px">iq 快捷给定 (1A≈409.6)</span>
       </div>
       <div class="form-row" style="align-items:center">
         <label class="muted" style="font-size:12px;cursor:pointer;user-select:none" title="交叉耦合前馈：ud_ff=-ωe·Lq·iq，uq_ff=+ωe·Ld·id。运行时开关 decouple_user_en，立即生效无需重烧，便于 A/B 对比 id 波动与 ud。">
@@ -534,6 +560,7 @@ if (IS_EMBED) document.body.classList.add('embedded');
 document.title = VIEW_ID === 'main' ? 'JLinkScope Web - 实时示波器' : ('JLinkScope 子示波器 [' + VIEW_ID + ']');
 
 let state = null, channels = [], groupTitles = {}, presets = [];
+let autoSeededView = false;
 let winS = 2.0, dispMode = "分组显示", aiAuto = false, isLocal = true;
 let layoutSig = "";
 let plots = new Map();  // key "g:<n>" -> {u, sig, card, body, lockY}
@@ -605,6 +632,22 @@ async function refreshState() {
     cp.className = 'conn-pill' + (d.connected ? ' ok' : (d.error ? ' err' : ''));
     cp.textContent = d.connected ? ('● 已连接 SN ' + (d.sn || '')) : '● 未连接';
     document.getElementById('btnConn').textContent = d.connected ? '断开 J-Link' : '连接 J-Link';
+    const tbc = document.getElementById('topBtnConn');
+    if (tbc) tbc.textContent = d.connected ? '断开 J-Link' : '连接 J-Link';
+    if (!autoSeededView && !(d.channels || []).length && d.mode === 'live') {
+      autoSeededView = true;
+      const defChs = [
+        {name: 'g_spd.speed_fb_rpm', group: 1}, {name: 'spd_ref', group: 1},
+        {name: 'g_il.iq', group: 2}, {name: 'g_il.id', group: 2},
+        {name: 'g_il.uq_q15', group: 3}, {name: 'g_il.ud_q15', group: 3},
+        {name: 'g_board.udc_raw', group: 4}
+      ];
+      uiCmd('set_channels', {
+        channels: defChs, replace: true, window_s: 5.0,
+        titles: {'1': '转速 rpm（反馈 / 给定）', '2': '电流 Iq / Id (A)', '3': '电压 ud / uq (q15)', '4': '母线电压 Udc (V)'}
+      }).then(refreshState);
+      return;
+    }
     document.getElementById('aiSwitch').checked = aiAuto;
     document.getElementById('aiBox').className = 'ai-box' + (aiAuto ? ' on' : '');
     document.getElementById('aiSub').textContent = aiAuto ? '已开启（允许 AI 写电机）' : '未开启（禁止 AI 写电机）';
@@ -681,12 +724,18 @@ async function pollMotor() {
       document.getElementById('kUdc').textContent = udc !== undefined ? (udc / 136.5).toFixed(2) : '--';
       document.getElementById('kUdc').style.color = (udc / 136.5) > 27.5 ? '#ff5c5c' : '';
       document.getElementById('kRun').textContent = `run=${m.run_req ?? '?'} moe=${m['g_board.moe_on'] ?? '?'}`;
-      document.getElementById('kLock').textContent = `spd_ref=${m.spd_ref ?? '?'}`;
+      document.getElementById('kLock').textContent = `spd_ref=${m.spd_ref ?? '?'} iq_ref=${m.iq_ref ?? '?'}`;
       document.getElementById('kFault').textContent = `fault=${m.fault_code ?? '?'}  stop=${m.stop_reason ?? '?'}`;
       const ff = m.fault_flags || 0;
       document.getElementById('kFault').style.color = (m.fault_code || (ff & 0x40) || m.stop_reason) ? '#ff5c5c' : '#e6edf3';
       document.getElementById('kFaultSub').textContent = `flags=${ff} (0x${Number(ff).toString(16).toUpperCase()})  udc_fault=${m.udc_fault ?? 0}`;
-      document.getElementById('motorInfo').textContent = `spd_ref=${m.spd_ref ?? '?'}  run_req=${m.run_req ?? '?'}  moe=${m['g_board.moe_on'] ?? '?'}  rpm=${rpm ?? '?'}  fault=${m.fault_code ?? '?'}`;
+      const isManual = Number(m.spd_en ?? 0) === 0;
+      const mLabel = document.getElementById('modeLabel');
+      if (mLabel) {
+        mLabel.textContent = m.spd_en === undefined ? '--' : (isManual ? '手动电流 (spd_en=0)' : '速度闭环 (spd_en=1)');
+        mLabel.style.color = isManual ? '#f0883e' : '#3ddc84';
+      }
+      document.getElementById('motorInfo').textContent = `${isManual ? '手动电流' : '速度闭环'} spd_ref=${m.spd_ref ?? '?'} iq_ref=${m.iq_ref ?? '?'} iq=${m['g_il.iq'] ?? '?'} rpm=${rpm ?? '?'} run=${m.run_req ?? '?'} moe=${m['g_board.moe_on'] ?? '?'} fault=${m.fault_code ?? '?'}`;
       const dChk = document.getElementById('decoupChk');
       const dInfo = document.getElementById('decoupInfo');
       if (dChk && m.decouple_user_en !== undefined && document.activeElement !== dChk) {
@@ -699,6 +748,13 @@ async function pollMotor() {
       }
       if (document.activeElement !== document.getElementById('spdIn') && m.spd_ref !== undefined) {
         document.getElementById('spdIn').value = m.spd_ref;
+      }
+      const iqIn = document.getElementById('iqIn');
+      const iqSl = document.getElementById('iqSlider');
+      if (m.iq_ref !== undefined) {
+        if (document.activeElement !== iqIn) iqIn.value = m.iq_ref;
+        if (document.activeElement !== iqSl) iqSl.value = m.iq_ref;
+        updIqAmps();
       }
     }
   } catch (e) {}
@@ -735,7 +791,7 @@ function rebuildPlots() {
     }
   }
   if (!groups.length) {
-    if (!root.querySelector('.empty-state')) root.innerHTML = '<div class="empty-state">还没有观测变量。<br>可在左侧搜索添加变量、点预设按钮，或告诉我（AI）你想看什么波形——勾选顶栏「AI AUTO 调试」后我会直接在这里摆好。</div>';
+    root.innerHTML = '<div class="empty-state">当前视图还没有观测变量。<br>点击左侧「恢复默认布局」「标准四图布局」，或搜索变量添加；也可连接 J-Link 后自动显示。</div>';
     return;
   }
   const es = root.querySelector('.empty-state');
@@ -983,7 +1039,7 @@ function syncTrigOptions() {
   // fill rawVar datalist with common runtime vars once symbols loaded
   const dl = document.getElementById('rawVarList');
   if (!dl.childElementCount) {
-    const common = ['spd_ref', 'run_req', 'hall_adv_deg10', 'hall_compensation', 'dir_inv'];
+    const common = ['spd_ref', 'iq_ref', 'spd_en', 'run_req', 'hall_adv_deg10', 'hall_compensation', 'dir_inv'];
     dl.innerHTML = common.map(n => `<option value="${n}">`).join('');
   }
 }
@@ -1114,14 +1170,58 @@ async function writeMotor(name, value) {
       const c = cl[name];
       toast(`${name} 超限已安全限幅：${c.requested} → ${c.applied}（上限 ±${c.limit}）`, true);
       if (name === 'spd_ref') document.getElementById('spdIn').value = c.applied;
+      if (name === 'iq_ref') {
+        document.getElementById('iqIn').value = c.applied;
+        document.getElementById('iqSlider').value = c.applied;
+        updIqAmps();
+      }
     }
     pollMotor();
   }
+  return r;
 }
 
 function quickSpd(v) {
   document.getElementById('spdIn').value = v;
   writeMotor('spd_ref', v);
+}
+
+function updIqAmps() {
+  const v = Number(document.getElementById('iqIn').value) || 0;
+  document.getElementById('iqAmps').textContent = '≈' + (v / 409.6).toFixed(2) + 'A';
+}
+
+function quickIq(v) {
+  document.getElementById('iqIn').value = v;
+  document.getElementById('iqSlider').value = v;
+  updIqAmps();
+  writeMotor('iq_ref', v);
+}
+
+function switchMode(mode) {
+  writeMotor('spd_en', mode);
+}
+
+async function applyManualIq() {
+  if (!motorConfirmed) {
+    if (!confirm('确认切到手动电流模式（spd_en=0）并按给定 iq_ref 输出转矩？\n手动模式无速度环限速，空载易飞车，请确保台架与供电安全。')) return;
+    motorConfirmed = true;
+  }
+  const iq = Number(document.getElementById('iqIn').value);
+  const r = await uiCmd('write', {writes: {iq_ref: iq, spd_en: 0}});
+  if (r.ok) {
+    const cl = r.result && r.result.clamped;
+    if (cl && cl.iq_ref) {
+      const c = cl.iq_ref;
+      toast(`iq_ref 超限已安全限幅：${c.requested} → ${c.applied}（上限 ±${c.limit}）`, true);
+      document.getElementById('iqIn').value = c.applied;
+      document.getElementById('iqSlider').value = c.applied;
+      updIqAmps();
+    } else {
+      toast(`已切手动电流模式，iq_ref=${iq}`);
+    }
+    pollMotor();
+  }
 }
 
 function writeRaw() {
@@ -1470,7 +1570,7 @@ const DEFAULT_SNAP_SOURCES = [
   {key:'id_ref', short:'id_ref', label:'id给定 id_ref', unit:'A'}, {key:'uq', short:'uq', label:'q轴电压 uq', unit:'q15'},
   {key:'ud', short:'ud', label:'d轴电压 ud', unit:'q15'}, {key:'udc', short:'udc', label:'母线电压 Udc', unit:'V'},
   {key:'iu_raw', short:'iu_raw', label:'iu原始ADC码', unit:'code'}, {key:'iv_raw', short:'iv_raw', label:'iv原始ADC码', unit:'code'},
-  {key:'hall', short:'hall', label:'霍尔状态hall', unit:'1..6'}
+  {key:'hall', short:'hall', label:'霍尔状态hall', unit:'1..6'}, {key:'fg', short:'FG', label:'FG电平(PB3)', unit:'0/1'}
 ];
 let snapSourcesMeta = DEFAULT_SNAP_SOURCES;
 
@@ -2004,5 +2104,6 @@ setInterval(pollMotor, 1000);
 function liveTick() { pollLive().finally(() => setTimeout(liveTick, 75)); }
 liveTick();
 </script>
+<script src="/static/workbench.js"></script>
 </body>
 </html>

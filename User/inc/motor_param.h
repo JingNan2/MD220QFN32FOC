@@ -14,7 +14,7 @@
 #define __MOTOR_PARAM_H
 
 /* ============================== 1. PWM ================================== */
-#define MOTOR_PWM_KHZ                 (16u)     /* 载波频率 16 kHz */
+#define MOTOR_PWM_KHZ                 (24u)     /* 载波频率 kHz（16kHz 时 ARR=1500/预算3000；24kHz 时 ARR=1000/预算2000） */
 #define MOTOR_DEADTIME_US             (0.45f)   /* 死区 0.45us（官方 uPWM_DTim），约 22 个 48MHz 计数 */
 #define MOTOR_ADC_TRG_DELTA           (10u)     /* ADC 触发点：周期结束前 10 个计数 */
 
@@ -26,17 +26,16 @@
 /* 新电流环 PI（物理参数整定，替代旧 Q15_PU>>15 方案——旧方案对 ADC counts 误差
    比例增益只有 ~0.0087Ω、带宽仅几 Hz，转速一高电流跟不上导致过流）。
    控制器物理模型：Kp = 2π·BW·L，Ki = 2π·BW·Rs，按母线 Udc/√3 折算到 Q15 电压。
-   Rs / L 未实测前请用保守值；知道实测相电感后改 L_MH 再提带宽。 */
-#define MOTOR_PHASE_R_OHM             (1.5f)    /* 相电阻 Ω（未实测估计值，取偏保守） */
-#define MOTOR_PHASE_L_MH              (4.4f)    /* 相电感 mH（未实测估计值；统一供电流环 Kp 与 d/q 解耦前馈使用） */
-#define MOTOR_CUR_BW_HZ               (80.0f)   /* 电流环初始目标带宽 Hz（台架保守起步值，RAM 可实时调 cur_kp_q4/cur_ki_q8） */
+   Rs / L 已实测（线间值 ÷2 得相值），按实测参数计算物理 PI 增益。 */
+#define MOTOR_PHASE_R_OHM             (0.93f / 2.0f) /* 相电阻 Ω（实测线间 0.93Ω ÷ 2 = 0.465Ω） */
+#define MOTOR_PHASE_L_MH              (1.3f / 2.0f)  /* 相电感 mH（实测线间 1.3mH ÷ 2 = 0.65mH；统一供电流环 Kp 与 d/q 解耦前馈） */
+#define MOTOR_CUR_BW_HZ               (250.0f)   /* 电流环初始目标带宽 Hz（台架保守起步值，RAM 可实时调 cur_kp_q4/cur_ki_q8） */
 #define MOTOR_CUR_PI_SCALE            (1.0f)    /* Kp/Ki 统一倍率（试机微调旋钮） */
-#define MOTOR_CUR_KC_SHIFT            (7)       /* 矢量限幅抗饱和：每拍回算 256/2^7=0.5 倍差额 */
-#define MOTOR_UDC_NOM_V               (24.0f)   /* 电流环 PI 折算参考母线电压 V（按实际母线 24V，原 12V 使增益翻倍自激） */
+#define MOTOR_UDC_NOM_V               (24.0f)   /* 额定直流母线电压 V（平台额定供电电压）：电流环物理 PI 增益折算为 Q15 电压的基准 */
 
-/* 速度环抗饱和系数（经 BOARD_PI_KC 引用）；旧标幺电流环 Kp/Ki 已删除 */
+
 #define MOTOR_CUR_KC_PU               (0.999f)
-#define MOTOR_MOD_MAX_PU              (0.8f)        /* PU16 -> 52428，约 80% 调制深度 */
+#define MOTOR_MOD_MAX_PU              (0.95f)       /* PU16 -> 62259，约 95% 调制深度（线性 SVPWM 区内，释放 3000rpm 电压裕量） */
 #define MOTOR_IQ_DEFAULT_CNT          (120)         /* 手动 iq_ref 上电默认值 */
 
 /* 相电流限制单位 A
@@ -44,29 +43,29 @@
    MAX：全局相电流矢量上限，速度环输出上限也取它
    本板 1A ≈ 409.6 counts；0 表示不启用。 */
 #define MOTOR_ISET_MIN_A              (0.50f)       /* 最小驱动电流，约 205 counts */
-#define MOTOR_ISET_MAX_A              (1.00f)       /* 电流安全上限，约 409 counts；相电流矢量和手动 iq_ref 超过它都自动钳到 ±此值 */
+#define MOTOR_ISET_MAX_A              (2.00f)       /* 电流安全上限，约 409 counts；相电流矢量和手动 iq_ref 超过它都自动钳到 ±此值 */
 
 /* ============================== 3b. d/q 解耦 =========================== */
 /* 交叉耦合前馈：ud_ff = -we*Ls*iq；uq_ff = +we*Ls*id（仅交叉耦合项，不含反电动势 ψ 项）。
    表贴式电机 Ld≈Lq=Ls，电感统一复用 3 节的 MOTOR_PHASE_L_MH，不再单独维护 LD/LQ 宏。
    编译宏 MOTOR_DECOUPLE_EN=1 时把解耦代码编入固件；运行默认关闭（decouple_user_en=0），
    可用 Web 电机卡片的“d/q 解耦前馈”勾选框手动开启做 A/B 对比（无需重新烧录）。 */
-#define MOTOR_DECOUPLE_EN             (1)           /* 1=编入解耦代码（运行默认关闭，可 Web 手动开）；0=完全裁掉 */
+#define MOTOR_DECOUPLE_EN             (0)           /* 1=编入解耦代码（可 Web 手动开做 A/B）；0=完全裁掉省 SRAM/Flash（量产默认） */
 
 /* ============================== 4. 速度环 =============================== */
 /* 外环默认模式：0=手动电流，1=速度环；只决定上电默认，运行时仍可改 spd_en */
 #define MOTOR_CTRL_MODE_CURRENT       (0)
 #define MOTOR_CTRL_MODE_SPEED         (1)
-#define MOTOR_CONTROL_MODE            (MOTOR_CTRL_MODE_SPEED)
+#define MOTOR_CONTROL_MODE            (MOTOR_CTRL_MODE_SPEED )
 
 #define MOTOR_SPD_PERIOD_MS           (2u)          /* 速度环周期 2 ms */
 #define MOTOR_SPD_KP_PU               (0.12f)     /* Q15_PU -> 4000 *///(0.1221f)  
 #define MOTOR_SPD_KI_PU               (0.003f)   /* Q15_PU -> 100  *///(0.003052f)
 #define MOTOR_SPD_DETUNE_RPM          (500)         /* 低于该转速时增益除以 DIV */
 #define MOTOR_SPD_DETUNE_DIV          (2u)          /* 低速降增益倍数 */
-#define MOTOR_SPD_REF_RPM             (1000)        /* 默认目标转速 */
-#define MOTOR_SPD_REF_MAX_RPM         (2000)        /* 目标转速安全上限 rpm：spd_ref 超限（含负向超幅）每 1ms 强制钳回 ±此值，防误填/误点 3000 反电动势冲顶触发保护 */
-#define MOTOR_SPD_REF_SLEW            (1)           /* 加速斜坡：每 2ms 加 1rpm，即 500rpm/s */
+#define MOTOR_SPD_REF_RPM             (3000)        /* 默认目标转速 */
+#define MOTOR_SPD_REF_MAX_RPM         (20000)       /* 目标转速放开上限 rpm（不再人为限速 3000）；20000 对应 Hall 高速插值表 4 拍边界，实际极速由母线电压/反电动势决定，OCP/OVP 保护仍生效 */
+#define MOTOR_SPD_REF_SLEW            (5)           /* 加速斜坡：每 2ms 加 1rpm，即 500rpm/s */
 #define MOTOR_SPD_STOP_SLEW           (12)          /* 减速/停机斜坡：每 2ms 减 12rpm，即 6000rpm/s */
 #define MOTOR_SPD_IQ_BRAKE_CNT        (120)         /* 刹车方向最大 iq */
 #define MOTOR_SPD_BRAKE_MIN_RPM       (500)         /* 低于该转速只滑行，不主动刹车 */
@@ -82,7 +81,7 @@
 /* ---- 5.1 霍尔零点偏移 / 相位超前 / 扇区几何补偿 ---- */
 /* 霍尔零点偏移（唯一偏移量，Q16 角度计数，65536=360°；与官方 HALL_COMPENSATION 对应）
    已移除原 -120° 与 -90° 坐标偏移并合并到本值，由 ud≈0 校准更新。 */
-#define MOTOR_HALL_COMPENSATION       (16318)       /* 霍尔零点偏移，Q16 角度计数 */
+#define MOTOR_HALL_COMPENSATION       (14621)       /* 霍尔零点偏移，Q16 角度计数（新线序序列 0x326451 对应闭环 ud≈0 精调最优值，已固化 Flash seq=15） */
 #define MOTOR_HALL_ADV_DEG            (0.0f)        /* 超前角上电默认值(度)，运行中可改 hall_adv_deg10；代码内硬限幅30°防误填 */
 #define MOTOR_HALL_ADV_REF_RPM        (3000)        /* 到该转速时达到最大超前角 */
 #define MOTOR_HALL_ADV_LPF_SHIFT      (3u)          /* 超前角低通，约 8ms @1kHz */
@@ -190,9 +189,9 @@
 /* ============================== 6. I-f 启动 ============================= */
 #define MOTOR_ALIGN_MS                (300u)        /* 对齐时间 */
 #define MOTOR_ALIGN_ID_CNT            (220)         /* 对齐 d 轴电流 */
-#define MOTOR_PULL_RPM                (50)          /* I-f 强拖转速指令 */
+#define MOTOR_PULL_RPM                (100)          /* I-f 强拖转速指令 */
 #define MOTOR_PULL_IQ_CNT             (200)         /* I-f 强拖电流 */
-#define MOTOR_IF_USE_ID               (1)           /* 1=Id 强拖，0=传统 Iq 强拖 */
+#define MOTOR_IF_USE_ID               (0)           /* 1=Id 强拖，0=传统 Iq 强拖 */
 #define MOTOR_HANDOFF_RAMP_MS         (150u)        /* 锁相后 Id->Iq 交接时间 */
 #define MOTOR_MOTION_RPM              (10)          /* 判定电机开始转动的滤波转速 */
 #define MOTOR_MOTION_HOLD_MS          (200u)        /* 检测到转动后等待时间 */
@@ -200,8 +199,8 @@
 #define MOTOR_DTH_SLEW_DIV            (2u)          /* I-f 角速度爬坡分频(1ms 基准) */
 #define MOTOR_LOCK_HOLD_MS            (200u)        /* 锁相后保持电流时间 */
 #define MOTOR_OL_MIN_MS               (300u)        /* I-f 最短时间，之后允许切闭环 */
-#define MOTOR_OL_CMD_RPM              (150)         /* I-f 强拖角速度指令 */
-#define MOTOR_HANDOFF_RPM             (70)          /* 允许切闭环的最低转速 */
+#define MOTOR_OL_CMD_RPM              (250)         /* I-f 强拖角速度指令 */
+#define MOTOR_HANDOFF_RPM             (120)          /* 允许切闭环的最低转速 */
 #define MOTOR_LOCK_MS                 (50u)         /* 锁相稳定确认时间 */
 
 /* ============================== 7. 保护 ================================= */
@@ -226,11 +225,21 @@
 
 #define MOTOR_UDC_OVP_V               (28.0f)       /* 过压保护 28V（ADC 满量程约 30V，设 32V 永不触发） */
 #define MOTOR_UDC_LVP_V               (10.0f)       /* 欠压保护 10V */
-#define MOTOR_UDC_OVP_REC_V           (27.0f)       /* 过压恢复 27V（预留） */
-#define MOTOR_UDC_LVP_REC_V           (11.0f)       /* 欠压恢复 11V（预留） */
+#define MOTOR_UDC_OVP_REC_V           (27.0f)       /* 过压恢复 27V：母线须降到此值以下并连续稳定 MOTOR_UDC_RECOVER_MS 才解除 OVP 闭锁（须 < MOTOR_UDC_OVP_V） */
+#define MOTOR_UDC_LVP_REC_V           (11.0f)       /* 欠压恢复 11V：母线须升到此值以上并连续稳定 MOTOR_UDC_RECOVER_MS 才解除欠压闭锁/允许启动（须 > MOTOR_UDC_LVP_V） */
 #define MOTOR_UDC_FAULT_MS            (5u)          /* 连续 5ms 超限才动作 */
 #define MOTOR_UDC_RECOVER_MS          (200u)        /* 回到恢复阈值后稳定 200ms 才清故障 */
-#define MOTOR_UDC_AUTO_RESTART        (0)           /* 1=恢复后自动 run_req=1，0=等待用户重启 */
+#define MOTOR_UDC_AUTO_RESTART        (1)           /* 1=恢复后自动 run_req=1，0=等待用户重启 */
+
+/* 缺相保护：某相电流持续近似为 0（|ix|*K < 电流矢量参考幅值 Iref，即 |ix| < Iref/K），
+   且连续持续窗口时间 MS 才判缺相，以避开正常运行某一相的过零点。
+   K（缺相保护电流系数）：越小近零判定阈值越宽、越灵敏；越大越严格、抗过零误报越强。
+   MIN_CURR_A：最小参考电流幅值（A），Iref 低于它时不判（避开停机收尾与极轻载）。
+   默认 K=4 / MS=100ms 时，2 对极电机转速在约 21rpm 以上正常过零均不会误报。 */
+#define MOTOR_PHASE_LOSS_EN           (1)           /* 1=启用缺相保护，0=关闭 */
+#define MOTOR_PHASE_LOSS_CURR_K       (4)           /* 缺相保护电流系数（整数 >=2，越小越灵敏） */
+#define MOTOR_PHASE_LOSS_MS           (100u)        /* 缺相保护窗口时间 ms（同一相持续满足才动作） */
+#define MOTOR_PHASE_LOSS_MIN_CURR_A   (0.12f)       /* 最小参考电流幅值 A（Iref 低于此值豁免，约 49 counts，须低于空载 iq_ref 防豁免误屏蔽） */
 
 /* 堵转/掉速保护：闭环低于 RPM 持续 MS 记一次，连续 TIMES 次后停机 */
 #define MOTOR_STALL_RPM               (60)          /* 掉速判定转速 */
@@ -242,5 +251,22 @@
 /* ============================== 8. 调试/测量 ============================ */
 /* 1=统计 ISR 周期数（isr_cyc_last/max、isr_ovf、tim14_dms），0=关闭以节省 ISR 时间 */
 #define MOTOR_ISR_STATS_ENABLE        (1)
+
+/* 16kHz 硬件同步快照录波（4通道 x 128点 = 1024B 缓冲区，含控制变量约 1058B SRAM）：
+   平时不调试算法设为 0：快照数组、控制变量、采样函数及中断调用全部不参与编译，彻底省出 SRAM；
+   网页普通曲线走 J-Link 轮询不受影响，网页检测到固件无快照符号会自动关闭快照面板。
+   需要 16kHz 触发录波时改为 1 重新编译烧录，网页自动识别开放快照功能。 */
+#define MOTOR_SNAP_EN                 (0)           /* 1=启用 PWM 同步快照录波（占约1KB SRAM），0=彻底关闭（省 SRAM） */
+
+/* ============================== 9. FG 转速脉冲输出 ===================== */
+/* FG 引脚固定为 PB3（QFN32 第 26 脚，UART1_TX 复用脚，经板上 R26=1kΩ 直连 XH-4PWB 第 4 脚 FG）。
+   默认每机械转 2 个脉冲（50% 方波）：3000rpm -> 100Hz，600rpm -> 20Hz。
+   使能 FG 后 UART1 串口调试不可同时使用 PB3；将 MOTOR_FG_EN 设为 0 可恢复为普通上拉输入。 */
+#define MOTOR_FG_EN                   (1)           /* 1=使能 FG 输出，0=关闭（PB3 上拉输入） */
+#define MOTOR_FG_PPR                  (2u)          /* 每机械转 FG 脉冲个数（纯整数，如 2/3/4） */
+#define MOTOR_FG_MIN_RPM              (12)          /* 转速绝对值低于此值视为停转：停脉冲并输出高电平 */
+#define MOTOR_FG_OPEN_DRAIN           (0)           /* 0=推挽输出（内部上拉），1=开漏输出（配合外部上拉电阻） */
+#define MOTOR_FG_POS_LOCK_EN          (1)           /* 1=按实际转子电角度锁相输出（每机械转严格 PPR 个脉冲、相位不随滤波滞后漂移）；0=按滤波转速由定时器自由翻转 */
+#define MOTOR_FG_PHASE_DEG10          (0)           /* 锁相模式下 FG 上升沿对应的电角度，单位 0.1° 电角度（0~3599；0=电角度0°处上升） */
 
 #endif /* __MOTOR_PARAM_H */

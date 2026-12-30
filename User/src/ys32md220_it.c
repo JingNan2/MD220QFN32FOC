@@ -9,6 +9,7 @@
 #include "board_ctx.h"
 #include "board_pwm.h"
 #include "board_adc.h"
+#include "board_fg.h"
 
 void NMI_Handler(void)
 {
@@ -43,4 +44,9 @@ void TIM1_BRK_UP_TRG_COM_IRQHandler(void)
 void ADC_COMP_IRQHandler(void)
 {
   BoardAdc_IRQHandler();
+}
+
+void TIM3_IRQHandler(void)
+{
+  BoardFg_Tim3IRQHandler();
 }

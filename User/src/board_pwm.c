@@ -156,27 +156,10 @@ void BoardPwm_MoeEnable(FunctionalState NewState)
   g_board.moe_on = ((TIM1->BDTR & TIM_BDTR_MOE) != 0u) ? 1u : 0u;
 }
 
-RAM_HOT void BoardPwm_SetCompareUVW(uint16_t ccr1, uint16_t ccr2, uint16_t ccr3)
-{
-  /* direct CCR writes: the lib call bounces through a veneer to Flash,
-     ~10cyc x3 every PWM tick for nothing */
-  TIM1->CCR1 = (uint32_t)ccr1;
-  TIM1->CCR2 = (uint32_t)ccr2;
-  TIM1->CCR3 = (uint32_t)ccr3;
-}
-
 void BoardPwm_SetTestMidDuty(void)
 {
   uint16_t mid = (uint16_t)(BOARD_PWM_PERIOD / 2u);
   BoardPwm_SetCompareUVW(mid, mid, mid);
-}
-
-RAM_HOT void BoardPwm_EnableAll(void)
-{
-  /* direct CCER write: runs every PWM tick via UsOutAB, keep it in SRAM */
-  TIM1->CCER |= (uint16_t)(TIM_CCER_CC1E | TIM_CCER_CC1NE |
-                           TIM_CCER_CC2E | TIM_CCER_CC2NE |
-                           TIM_CCER_CC3E | TIM_CCER_CC3NE);
 }
 
 void BoardPwm_BreakIRQHandler(void)

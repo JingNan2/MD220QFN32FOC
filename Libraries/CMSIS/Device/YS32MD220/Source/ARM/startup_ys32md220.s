@@ -18,7 +18,7 @@
 ;   <o> Stack Size (in Bytes) <0x0-0xFFFFFFFF:8>
 ; </h>
 
-Stack_Size      EQU     0x280
+Stack_Size      EQU     0x200
 
                 AREA    STACK, NOINIT, READWRITE, ALIGN=3
 __stack_limit

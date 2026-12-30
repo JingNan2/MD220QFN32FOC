@@ -12,6 +12,7 @@
 #include "board_adc.h"
 #include "board_comp.h"
 #include "board_hall.h"
+#include "board_fg.h"
 #include "board_isrtim.h"
 #include "app_stage.h"
 
@@ -52,6 +53,7 @@ int main(void)
   BoardComp_Init();
   BoardPwm_BreakEnable();
   BoardHall_Init();
+  BoardFg_Init();
   AppStage_Init();
 
   while (1)

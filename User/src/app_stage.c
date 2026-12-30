@@ -13,6 +13,7 @@
 #include "board_adc.h"
 #include "board_comp.h"
 #include "board_hall.h"
+#include "board_fg.h"
 #include "board_svm.h"
 #include "board_il.h"
 #include "board_spd.h"
@@ -30,12 +31,26 @@ volatile uint8_t  run_req = 0u;
 #else
 volatile uint8_t  run_req = 1u;
 #endif
-volatile uint8_t  stop_reason = 0u; /* 1=soft OC, 2=OCP retry, 3=OVP, 4=LVP, 5=stall, 6=OCP latched, 7=zero speed */
+volatile uint8_t  stop_reason = 0u; /* 1=soft OC, 2=OCP retry, 3=OVP, 4=LVP, 5=stall, 6=OCP latched, 7=zero speed, 8=cal stop, 9=phase loss */
 volatile int16_t  stop_ioc = 0;   /* max |phase current| at soft-OC trip */
 volatile uint8_t  stop_iph = 0u;  /* 0=U, 1=V, 2=W */
 volatile uint8_t  fault_code = (uint8_t)FAULT_NONE;
 volatile uint16_t fault_flags = 0u;
+volatile uint16_t phase_loss_ms = 0u;    /* 缺相特征连续满足的 ms 计数 */
+volatile uint8_t  phase_loss_phase = 0xFFu; /* 0=U, 1=V, 2=W, 3=多相近零, 0xFF=无 */
+
+#if (MOTOR_PHASE_LOSS_EN != 0)
+/* 缺相电流系数须 >= 2（|ix|*K < |ilive| 中 K=1 会失去正常三相与缺相的区分度） */
+typedef char pl_curr_k_range_check[((int)MOTOR_PHASE_LOSS_CURR_K >= 2) ? 1 : -1];
+#endif
+volatile uint8_t  param_save_cmd = 0u;     /* write 1 in main-loop to persist comp+geom+map */
+volatile uint8_t  param_save_status = 0u;  /* 0=none, 1=ok, 2=busy, 3=flash err */
 volatile uint8_t  udc_fault = 0u;   /* 0=none, 1=OVP, 2=LVP */
+volatile uint8_t  udc_start_lock = 1u; /* 1=欠压启动闭锁中（母线须升至 LVP_REC_V 稳定才解锁）, 0=母线允许启动 */
+
+/* Compile-time hysteresis sanity check (integer count constants only). */
+typedef char udc_ovp_hyst_order_check[((int)BOARD_UDC_OVP_REC_CNT < (int)BOARD_UDC_OVP_CNT) ? 1 : -1];
+typedef char udc_lvp_hyst_order_check[((int)BOARD_UDC_LVP_REC_CNT > (int)BOARD_UDC_LVP_CNT) ? 1 : -1];
 
 static void AppFault_Report(FaultCode_t code)
 {
@@ -108,6 +123,7 @@ static uint8_t  s_udc_lv_ms = 0u;
 static uint8_t  s_udc_was_run = 0u;
 #endif
 static uint16_t s_udc_rec_ms = 0u;
+static uint16_t s_udc_lk_ms = 0u;
 static uint8_t  s_step = 0u;
 static uint16_t s_angle_q16 = 0u;
 static uint16_t s_hall_angle_q16 = 0u;
@@ -238,15 +254,9 @@ RAM_FN static void AppState_Set(AppState_t new_state)
   }
 }
 
-RAM_FN static uint8_t S3_HallToStep(uint8_t hall_state)
+static __forceinline uint8_t S3_HallToStep(uint8_t hall_state)
 {
-  if ((hall_state < 1u) || (hall_state > 6u))
-  {
-    return 0u;
-  }
-  /* The Hall sector angle is direction-independent: the same physical sector
-     maps to the same step going either way. Reverse is done with signed
-     speed/iq, not by mirroring the map. */
+  /* BoardHall_GetStep 内部已有完全相同的 1..6 边界判断（越界同样返回 0），内联去掉重复判断与一层 BL */
   return BoardHall_GetStep(hall_state);
 }
 
@@ -292,18 +302,6 @@ static void S3_StopSafe(void)
   BoardPwm_BreakEnable();
 }
 //Hall 角度插值斜率 计算
-/* Physical width (Q16 angle counts) of sector `step` = base(step+1) - base(step)
-   in mod-65536 arithmetic; equals true angular span regardless of hall_compensation.
-   Edge-only helper: runs in Flash to save scarce RAMCODE1 space. */
-static uint16_t HallSectorWidthQ16(uint8_t step)
-{
-  uint8_t next = (uint8_t)(step + 1u);
-  if (next >= 6u)
-  {
-    next = 0u;
-  }
-  return (uint16_t)(S3_StepToDAxis(next) - S3_StepToDAxis(step));
-}
 
 /* Legacy fixed-60deg slope update on a Hall edge (runs in Flash, edge-only). */
 static uint8_t HallLegacySlopeAtEdge(uint32_t period_ticks)
@@ -333,104 +331,134 @@ static uint8_t HallLegacySlopeAtEdge(uint32_t period_ticks)
   return 0u;
 }
 
+/* Hall-edge slope/base reset (Flash execution). Moving the edge-only heavy block
+   out of RAMCODE1 removes 4 SRAM->Flash long-branch veneers and lets widths be
+   computed inline from boundary bases instead of 5 repeated S3_StepToDAxis calls.
+   All state updates and numerical results are identical to the old edge branch. */
+/* 强制内联到唯一调用者 HallAngInterpRaw，消除边沿拍的栈帧溢出与重复全局量装载 */
+static __forceinline uint16_t HallInterpEdgeReset(uint8_t step_in, uint32_t now)
+{
+  uint32_t step = step_in;
+  uint32_t last_step = s_step_last;
+  uint32_t period_ticks = 0u;
+  uint32_t period_ok = 0u;
+  uint32_t slope_ready = 0u;
+  uint32_t next;
+  int8_t sign = s_interp_sign;
+  uint16_t base;
+  uint16_t w_old_prev;
+  uint16_t base_next = 0u;
+  uint16_t base_out;
+
+  if (step >= 6u)
+  {
+    step -= 6u;
+  }
+  next = step + 1u;
+  if (next >= 6u)
+  {
+    next = 0u;
+  }
+
+  /* Hall sector angle is direction-independent; interpolate in the
+     direction the rotor is actually turning (step +1 = forward). */
+  if (last_step != 0xFFu)
+  {
+    uint32_t prev = last_step + 5u;
+
+    if (prev >= 6u)
+    {
+      prev -= 6u;
+    }
+    period_ticks = now - s_hall_edge_tick;
+    /* 复用同一次区间判断结果，供下方双扇区斜率计算直接使用 */
+    if ((period_ticks >= 4u) && (period_ticks < 8000u))
+    {
+      period_ok = 1u;
+      s_edge_period_ticks = period_ticks;
+    }
+    if (step == next)
+    {
+      sign = 1;
+    }
+    else if (step == prev)
+    {
+      sign = -1;
+    }
+  }
+  else
+  {
+    sign = (dir_inv != 0u) ? (int8_t)(-1) : (int8_t)1;
+  }
+  s_interp_sign = sign;
+
+  if (hall_sector_comp_en != 0u)
+  {
+    /* Non-uniform sector geometry: start from true sector boundary (for reverse,
+       enter at upper boundary base(step+1)), advance at the angular rate estimated
+       from recent sectors' true angle span / elapsed ticks, clamp to true width. */
+    base_next = (uint16_t)((uint16_t)next * DEG60_Q16 +
+                           hall_step_ofs_q16[next]);
+    base = (uint16_t)((uint16_t)step * DEG60_Q16 + hall_step_ofs_q16[step]);
+    w_old_prev = s_cur_width_q16; /* 覆盖前先取出刚结束扇区的真实宽度，避免读到新扇区宽度导致分子错位一扇区 */
+    s_cur_width_q16 = (uint16_t)(base_next - base);
+    /* last_step < 6 已同时涵盖 last_step != 0xFF，配合 period_ok 省两次比较 */
+    if ((last_step < 6u) && (period_ok != 0u))
+    {
+      /* w_old_prev 为刚结束扇区宽度，与本次 period_ticks 严格对应 */
+      uint16_t w_old = w_old_prev;
+      uint32_t t_sum = period_ticks;
+      uint32_t w_sum = (uint32_t)w_old;
+
+      if ((s_prev_period_ticks >= 4u) && (s_prev_period_ticks < 8000u) &&
+          (s_prev_width_q16 != 0u))
+      {
+        t_sum += (uint32_t)s_prev_period_ticks;
+        w_sum += (uint32_t)s_prev_width_q16;
+      }
+      s_prev_period_ticks = (uint16_t)period_ticks;
+      s_prev_width_q16 = w_old;
+      if (t_sum < 8u)
+      {
+        t_sum = 8u;
+      }
+      s_advance_q16 = (uint16_t)(((uint32_t)w_sum *
+                                  BoardQ_RecipQ20Fast((uint16_t)t_sum)) >> 20);
+      slope_ready = 1u;
+    }
+    else
+    {
+      s_prev_period_ticks = 0u;
+      s_prev_width_q16 = 0u;
+    }
+    base_out = (sign < 0) ? base_next : base;
+  }
+  else
+  {
+    /* Legacy fixed 60 deg per sector interpolation (A/B reference). */
+    base = (uint16_t)((uint16_t)step * DEG60_Q16);
+    if (last_step != 0xFFu)
+    {
+      slope_ready = HallLegacySlopeAtEdge(period_ticks);
+    }
+    base_out = base;
+  }
+  s_hall_base_q16 = base_out;
+  s_advance_dirty = (slope_ready != 0u) ? 0u : 1u;
+  s_advance_acc_q16 = 0;
+  s_step_last = (uint8_t)step;
+  s_hall_edge_tick = now;
+  return base_out;
+}
+
 /* Raw D-axis Hall angle: no hall_compensation, no speed-dependent advance.
    Caller adds hall_compensation + phase advance for closed-loop control, or uses the
    raw value directly for calibration observation. */
-RAM_HOT static uint16_t HallAngInterpRaw(uint8_t step)
+static uint16_t HallAngInterpRaw(uint8_t step)
 {
-  uint16_t base;
-  uint32_t now;
-  uint32_t period_ticks = 0u;
-  uint8_t slope_ready;
-
-  now = g_board.jeoseq_count;
   if (step != s_step_last)
   {
-    uint8_t next = (uint8_t)(step + 1u);
-    uint8_t prev = (uint8_t)(s_step_last + 5u);
-
-    if (next >= 6u)
-    {
-      next = 0u;
-    }
-    if (prev >= 6u)
-    {
-      prev = (uint8_t)(prev - 6u);
-    }
-    /* Hall sector angle is direction-independent; interpolate in the
-       direction the rotor is actually turning (step +1 = forward). */
-    if (s_step_last != 0xFFu)
-    {
-      period_ticks = now - s_hall_edge_tick;
-      if (period_ticks >= 4u && period_ticks < 8000u)
-      {
-        s_edge_period_ticks = period_ticks;
-      }
-      if (step == next)
-      {
-        s_interp_sign = 1;
-      }
-      else if (step == prev)
-      {
-        s_interp_sign = -1;
-      }
-    }
-    else
-    {
-      s_interp_sign = (dir_inv != 0u) ? -1 : 1;
-    }
-
-    base = S3_StepToDAxis(step);
-    slope_ready = 0u;
-    if (hall_sector_comp_en != 0u)
-    {
-      /* Non-uniform sector geometry: start from true sector boundary (for reverse,
-         enter at upper boundary base(step+1)), advance at the angular rate estimated
-         from recent sectors' true angle span / elapsed ticks, clamp to true width. */
-      s_cur_width_q16 = HallSectorWidthQ16(step);
-      if ((s_step_last != 0xFFu) && (period_ticks >= 4u) && (period_ticks < 8000u))
-      {
-        uint32_t w_old = (uint32_t)HallSectorWidthQ16(s_step_last);
-        uint32_t t_sum = period_ticks;
-        uint32_t w_sum = w_old;
-
-        if ((s_prev_period_ticks >= 4u) && (s_prev_period_ticks < 8000u) &&
-            (s_prev_width_q16 != 0u))
-        {
-          t_sum += (uint32_t)s_prev_period_ticks;
-          w_sum += (uint32_t)s_prev_width_q16;
-        }
-        s_prev_period_ticks = (uint16_t)period_ticks;
-        s_prev_width_q16 = (uint16_t)w_old;
-        if (t_sum < 8u)
-        {
-          t_sum = 8u;
-        }
-        s_advance_q16 = (uint16_t)(((uint32_t)w_sum *
-                                    BoardQ_RecipQ20((uint16_t)t_sum)) >> 20);
-        slope_ready = 1u;
-      }
-      else
-      {
-        s_prev_period_ticks = 0u;
-        s_prev_width_q16 = 0u;
-      }
-      s_hall_base_q16 = (s_interp_sign < 0) ? S3_StepToDAxis(next) : base;
-    }
-    else
-    {
-      /* Legacy fixed 60 deg per sector interpolation (A/B reference). */
-      if (s_step_last != 0xFFu)
-      {
-        slope_ready = HallLegacySlopeAtEdge(period_ticks);
-      }
-      s_hall_base_q16 = base;
-    }
-    s_advance_dirty = (slope_ready != 0u) ? 0u : 1u;
-    s_advance_acc_q16 = 0;
-    s_step_last = step;
-    s_hall_edge_tick = now;
-    return (uint16_t)s_hall_base_q16;
+    return HallInterpEdgeReset(step, g_board.jeoseq_count);
   }
 
   if (hall_sector_comp_en != 0u)
@@ -1346,12 +1374,16 @@ static void AppStage_Start(void)
 #if (BOARD_S1_SOFT_OC_ENABLE != 0)
   s_oc_hit = 0u;
 #endif
+  /* Never clear Udc latch here: recovery is owned solely by App1ms_ServiceUdc(). */
+  if ((udc_fault != 0u) || (udc_start_lock != 0u))
+  {
+    return;
+  }
   stop_reason = 0u;
   stop_ioc = 0;
   stop_iph = 0u;
   s_udc_ov_ms = 0u;
   s_udc_lv_ms = 0u;
-  udc_fault = 0u;
 #if (MOTOR_UDC_AUTO_RESTART != 0)
   s_udc_was_run = 0u;
 #endif
@@ -1362,6 +1394,8 @@ static void AppStage_Start(void)
   s_drop_ms = 0u;
   s_stall_cnt = 0u;
   s_stall_ok_ms = 0u;
+  phase_loss_ms = 0u;
+  phase_loss_phase = 0xFFu;
   s_step_last = 0xFFu;
   s_hall_state_last = 0xFFu;
   s_interp_sign = (dir_inv != 0u) ? -1 : 1;
@@ -2188,7 +2222,7 @@ static void HallLearn_StartByMode(uint8_t mode)
   }
   else if (mode == 2u)
   {
-    if (udc_fault != 0u)
+    if ((udc_fault != 0u) || (udc_start_lock != 0u))
       HallLearn_Fail(HALL_LEARN_ERR_FAULT);
     else
       HallLearn_StartPowered();
@@ -2504,27 +2538,85 @@ static void App1ms_ServiceSoftOc(void)
 }
 #endif
 
-/* Udc over/under-voltage protection + recovery. Runs in the 1 ms task.
-   Trip: 5 ms beyond OVP/LVP. Recover: 200 ms inside OVP_REC/LVP_REC. */
+/* Udc over/under-voltage protection + hysteresis recovery. Runs in the 1 ms task.
+   OVP trip: >= OVP_V for MOTOR_UDC_FAULT_MS; recover: <= OVP_REC_V for MOTOR_UDC_RECOVER_MS.
+   LVP trip: <= LVP_V for MOTOR_UDC_FAULT_MS (while running -> FAULT_LVP latch); any
+             state crossing below LVP_V latches udc_start_lock (UVLO start inhibit).
+   UVLO release: >= LVP_REC_V continuously for MOTOR_UDC_RECOVER_MS.
+   Between trip and recovery thresholds (27..28V / 10..11V) state holds (hysteresis). */
 static void App1ms_ServiceUdc(void)
 {
   uint16_t raw;
   uint8_t recovered;
+  uint8_t was_active;
 
   if (g_board.offset_ready == 0u)
   {
     return;
   }
   raw = g_board.udc_raw;
+  was_active = ((run_req != 0u) || (g_board.moe_on != 0u)) ? 1u : 0u;
 
-  if (udc_fault != 0u)
+  /* 1. Under-voltage lockout window (10V trip / 11V release hysteresis).
+        Runs in every state (including IDLE) so an undervolted bus cannot start. */
+  if (raw <= (uint16_t)BOARD_UDC_LVP_CNT)
   {
-    /* An active Udc fault must not be bypassed by setting run_req=1. */
-    if (run_req != 0u)
+    if (s_udc_lv_ms < 255u)
+    {
+      s_udc_lv_ms++;
+    }
+    if (s_udc_lv_ms >= (uint8_t)MOTOR_UDC_FAULT_MS)
+    {
+      udc_start_lock = 1u;
+      s_udc_lk_ms = 0u;
+    }
+  }
+  else
+  {
+    s_udc_lv_ms = 0u;
+  }
+
+  if (udc_start_lock != 0u)
+  {
+    if ((udc_fault == 0u) && (raw >= (uint16_t)BOARD_UDC_LVP_REC_CNT))
+    {
+      if (s_udc_lk_ms < 65535u)
+      {
+        s_udc_lk_ms++;
+      }
+      if (s_udc_lk_ms >= (uint16_t)MOTOR_UDC_RECOVER_MS)
+      {
+        udc_start_lock = 0u;
+        s_udc_lk_ms = 0u;
+        s_udc_lv_ms = 0u;
+      }
+    }
+    else if (udc_fault == 0u)
+    {
+      s_udc_lk_ms = 0u;
+    }
+
+    /* Hard safety net: never leave PWM outputs enabled inside UVLO lockout.
+       Note run_req is cleared here, so FAULT_LVP below uses was_active. */
+    if (g_board.moe_on != 0u)
     {
       S3_StopSafe();
       run_req = 0u;
     }
+  }
+
+  /* 2. Active OVP / LVP fault latch: enforce stop, recover only inside REC band. */
+  if (udc_fault != 0u)
+  {
+    if (run_req != 0u)
+    {
+      run_req = 0u;
+    }
+    if ((g_board.moe_on != 0u) || (s_state != APP_STATE_IDLE))
+    {
+      S3_StopSafe();
+    }
+
     if (udc_fault == 1u)
     {
       recovered = (raw <= (uint16_t)BOARD_UDC_OVP_REC_CNT) ? 1u : 0u;
@@ -2542,20 +2634,47 @@ static void App1ms_ServiceUdc(void)
       }
       if (s_udc_rec_ms >= (uint16_t)MOTOR_UDC_RECOVER_MS)
       {
+        uint8_t old_fault = udc_fault;
+#if (MOTOR_UDC_AUTO_RESTART != 0)
+        uint8_t was_run = s_udc_was_run;
+#endif
         udc_fault = 0u;
         s_udc_rec_ms = 0u;
         s_udc_ov_ms = 0u;
         s_udc_lv_ms = 0u;
-        fault_code = (uint8_t)FAULT_NONE;
-        stop_reason = 0u;
+        /* Clear only our own fault code / stop reason; never mask another fault. */
+        if (old_fault == 1u)
+        {
+          if (fault_code == (uint8_t)FAULT_OVP)
+          {
+            fault_code = (uint8_t)FAULT_NONE;
+          }
+          if (stop_reason == 3u)
+          {
+            stop_reason = 0u;
+          }
+        }
+        else
+        {
+          /* LVP fault recovery condition IS >= LVP_REC_V stable: release UVLO start lock together. */
+          udc_start_lock = 0u;
+          s_udc_lk_ms = 0u;
+          if (fault_code == (uint8_t)FAULT_LVP)
+          {
+            fault_code = (uint8_t)FAULT_NONE;
+          }
+          if (stop_reason == 4u)
+          {
+            stop_reason = 0u;
+          }
+        }
 #if (MOTOR_UDC_AUTO_RESTART != 0)
         s_udc_was_run = 0u;
-        /* Do not auto-restart when the speed command is zero: that would
-           start the motor only for the zero-speed stop to cut it again. */
-        if ((s_udc_was_run != 0u) && (run_req == 0u) && (spd_ref > 0) &&
-            (angle_mode == 0u))
+        if ((was_run != 0u) && (spd_ref > 0) && (angle_mode == 0u) &&
+            (udc_start_lock == 0u) && (g_hall_learn_cmd == 0u) &&
+            (fault_code == (uint8_t)FAULT_NONE))
         {
-          run_req = 1u;
+          run_req = 1u; /* s_run_last==0 -> normal AppStage_Start on next loop pass */
         }
 #endif
       }
@@ -2567,6 +2686,7 @@ static void App1ms_ServiceUdc(void)
     return;
   }
 
+  /* 3. Over-voltage trip (checked in run AND idle: regen pump-up also matters). */
   if (raw >= (uint16_t)BOARD_UDC_OVP_CNT)
   {
     if (s_udc_ov_ms < 255u)
@@ -2579,15 +2699,16 @@ static void App1ms_ServiceUdc(void)
 #if (MOTOR_UDC_AUTO_RESTART != 0)
       s_udc_was_run = (run_req != 0u) ? 1u : 0u;
 #endif
+      s_udc_rec_ms = 0u;
       udc_fault = 1u;
       AppFault_Report(FAULT_OVP);
       stop_reason = 3u;
+      if (s_state == APP_STATE_CAL)
+      {
+        cal_result = CAL_RES_FAULT;
+      }
       if (run_req != 0u)
       {
-        if (s_state == APP_STATE_CAL)
-        {
-          cal_result = CAL_RES_FAULT;
-        }
         S3_StopSafe();
         run_req = 0u;
       }
@@ -2599,37 +2720,24 @@ static void App1ms_ServiceUdc(void)
     s_udc_ov_ms = 0u;
   }
 
-  if (run_req == 0u)
+  /* 4. Under-voltage trip while running: raise FAULT_LVP latch (udc_start_lock
+        was already raised above). In IDLE low bus only inhibits start. */
+  if ((udc_start_lock != 0u) && (was_active != 0u) &&
+      (s_udc_lv_ms >= (uint8_t)MOTOR_UDC_FAULT_MS))
   {
-    s_udc_lv_ms = 0u;
-    return;
-  }
-  if (raw <= (uint16_t)BOARD_UDC_LVP_CNT)
-  {
-    if (s_udc_lv_ms < 255u)
-    {
-      s_udc_lv_ms++;
-    }
-    if (s_udc_lv_ms >= (uint8_t)MOTOR_UDC_FAULT_MS)
-    {
-      s_udc_lv_ms = (uint8_t)MOTOR_UDC_FAULT_MS;
 #if (MOTOR_UDC_AUTO_RESTART != 0)
-      s_udc_was_run = 1u;
+    s_udc_was_run = was_active;
 #endif
-      udc_fault = 2u;
-      AppFault_Report(FAULT_LVP);
-      stop_reason = 4u;
-      if (s_state == APP_STATE_CAL)
-      {
-        cal_result = CAL_RES_FAULT;
-      }
-      S3_StopSafe();
-      run_req = 0u;
+    udc_fault = 2u;
+    AppFault_Report(FAULT_LVP);
+    stop_reason = 4u;
+    s_udc_rec_ms = 0u;
+    if (s_state == APP_STATE_CAL)
+    {
+      cal_result = CAL_RES_FAULT;
     }
-  }
-  else
-  {
-    s_udc_lv_ms = 0u;
+    S3_StopSafe();
+    run_req = 0u;
   }
 }
 
@@ -2721,6 +2829,139 @@ static void App1ms_ServiceStall(void)
     }
   }
 }
+
+#if (MOTOR_PHASE_LOSS_EN != 0)
+/* 缺相保护：1ms 主循环纯整数判断、无除法，不占 16kHz 电流环中断预算。
+   原理：缺相相的电流自身会持续停在近零带（|ix|*K < Iref，即 |ix| < Iref/K），
+         而正常相只是在过零点短暂跌进近零带，随后它自己的电流就会升到正常幅值。
+   状态机（只锁一个候选相 phase_loss_phase 并只盯它自己的电流）：
+     - 锁定相 p 的近零条件 zu/zv/zw 仍成立 -> 计时 phase_loss_ms 一直累加，不受另外两相波动/过零干扰；
+     - 锁定相 p 自己恢复幅值 -> 立即清零重选，正常三相轮流过零绝不会跨相累积；
+     - 若起初三相都近零(候选3)，随后另外两相恢复只剩一相近零 -> 平滑转锁该相并保留已计时间；
+     - 两/三相全断时三相持续近零 -> 候选保持 3 并触发。
+   豁免：校准/自学习/空闲、I-f 对齐、锁相保持、零速停机收尾、参考电流幅值过小。 */
+static void App1ms_ServicePhaseLoss(void)
+{
+  int16_t iu_abs, iv_abs, iw_abs, id_abs, iq_abs, iref;
+  uint8_t zu, zv, zw, mask, keep = 0u;
+
+  if ((run_req == 0u) || (g_board.moe_on == 0u) || (g_board.offset_ready == 0u) ||
+      (s_state == APP_STATE_IDLE) || (s_state == APP_STATE_CAL) ||
+      (s_state == APP_STATE_LEARN) || (s_stop_ramp_active != 0u) ||
+      ((s_state == APP_STATE_IF_RUN) &&
+       (s_if_run_ms < (uint16_t)BOARD_S4_OL_ALIGN_MS)) ||
+      ((s_state == APP_STATE_HALL_LOCK) && (s_lock_hold_ms != 0u)))
+  {
+    phase_loss_ms = 0u;
+    /* 已报缺相故障时保留触发相别供排查，下次正常启动时清零 */
+    if (fault_code != (uint8_t)FAULT_PHASE_LOSS)
+    {
+      phase_loss_phase = 0xFFu;
+    }
+    return;
+  }
+
+  iu_abs = (g_board.iu < 0) ? (int16_t)(-g_board.iu) : g_board.iu;
+  iv_abs = (g_board.iv < 0) ? (int16_t)(-g_board.iv) : g_board.iv;
+  iw_abs = (g_board.iw < 0) ? (int16_t)(-g_board.iw) : g_board.iw;
+
+  /* 电流矢量参考幅值近似：max + 3/8*min（与 App1ms_LimitCurrentRefs 一致，免开方） */
+  id_abs = (g_il.id_ref < 0) ? (int16_t)(-g_il.id_ref) : g_il.id_ref;
+  iq_abs = (g_il.iq_ref < 0) ? (int16_t)(-g_il.iq_ref) : g_il.iq_ref;
+  if (id_abs >= iq_abs)
+  {
+    iref = (int16_t)(id_abs + ((iq_abs * 3) >> 3));
+  }
+  else
+  {
+    iref = (int16_t)(iq_abs + ((id_abs * 3) >> 3));
+  }
+
+  /* 参考电流太小（如停机零给定）时不判缺相 */
+  if (iref < (int16_t)BOARD_PHASE_LOSS_MIN_CNT)
+  {
+    phase_loss_ms = 0u;
+    if (fault_code != (uint8_t)FAULT_PHASE_LOSS)
+    {
+      phase_loss_phase = 0xFFu;
+    }
+    return;
+  }
+
+  zu = ((int32_t)iu_abs * BOARD_PHASE_LOSS_CURR_K < (int32_t)iref) ? 1u : 0u;
+  zv = ((int32_t)iv_abs * BOARD_PHASE_LOSS_CURR_K < (int32_t)iref) ? 1u : 0u;
+  zw = ((int32_t)iw_abs * BOARD_PHASE_LOSS_CURR_K < (int32_t)iref) ? 1u : 0u;
+  mask = (uint8_t)(zu | (zv << 1) | (zw << 2));
+
+  /* 1. 校验已锁定候选相是否仍在自己的近零带内（只盯该相自己） */
+  if ((phase_loss_phase == 0u) && (zu != 0u))
+  {
+    keep = 1u;
+  }
+  else if ((phase_loss_phase == 1u) && (zv != 0u))
+  {
+    keep = 1u;
+  }
+  else if ((phase_loss_phase == 2u) && (zw != 0u))
+  {
+    keep = 1u;
+  }
+  else if (phase_loss_phase == 3u)
+  {
+    if (mask == 7u)
+    {
+      keep = 1u;
+    }
+    else if ((mask == 1u) || (mask == 2u) || (mask == 4u))
+    {
+      phase_loss_phase = (mask == 1u) ? 0u : ((mask == 2u) ? 1u : 2u);
+      keep = 1u;
+    }
+  }
+
+  /* 2. 原候选相电流已恢复（正常过零点通过），立即清零并按当前状态重选 */
+  if (keep == 0u)
+  {
+    if (mask == 1u)
+    {
+      phase_loss_phase = 0u;
+    }
+    else if (mask == 2u)
+    {
+      phase_loss_phase = 1u;
+    }
+    else if (mask == 4u)
+    {
+      phase_loss_phase = 2u;
+    }
+    else if (mask == 7u)
+    {
+      phase_loss_phase = 3u;
+    }
+    else
+    {
+      phase_loss_phase = 0xFFu;
+    }
+    phase_loss_ms = 0u;
+  }
+
+  if (phase_loss_phase != 0xFFu)
+  {
+    if (phase_loss_ms < 60000u)
+    {
+      phase_loss_ms++;
+    }
+    if (phase_loss_ms >= BOARD_PHASE_LOSS_MS)
+    {
+      /* 确认缺相：停机锁存故障，不自动重试，插好线后手动 run_req=1 重启 */
+      AppFault_Report(FAULT_PHASE_LOSS);
+      stop_reason = 9u;
+      S3_StopSafe();
+      run_req = 0u;
+    }
+  }
+}
+#endif
 
 /* Zero-speed stop: spd_ref=0 is a "stop" command, not "hold at 0 rpm".
    The speed loop first brakes the rotor naturally. Once it is below
@@ -2831,6 +3072,7 @@ void AppStage_On1ms(void)
   App1ms_UpdateHall();
 
   BoardSpd_On1ms();
+  BoardFg_On1ms();
   App1ms_UpdateAdvance();
   App1ms_UpdatePhaseAdvance();
   App1ms_RampClOffset();
@@ -2858,12 +3100,100 @@ void AppStage_On1ms(void)
 #endif
 
   App1ms_ServiceStall();
+#if (MOTOR_PHASE_LOSS_EN != 0)
+  App1ms_ServicePhaseLoss();
+#endif
   App1ms_ServiceZeroSpd();
   App1ms_ServiceState();
   App1ms_UpdateCurrentRefs();
+
+  /* Safe online parameter persist (main-loop context, never while driving).
+     Saves current hall_compensation + current ofs/scale + current map WITHOUT
+     resetting RAM geometry (unlike HallLearn_Commit which clears ofs first).
+     param_save_status: 1=ok, 2=rejected (run_req/MOE active), 3=flash error. */
+  if (param_save_cmd != 0u)
+  {
+    uint8_t req = param_save_cmd;
+    param_save_cmd = 0u;
+    if (req == 1u)
+    {
+      if ((run_req != 0u) || (g_board.moe_on != 0u))
+      {
+        param_save_status = 2u;
+      }
+      else if (BoardHall_SaveFlash(BoardHall_PackCurrentMap(), 1u) != 0u)
+      {
+        param_save_status = 1u;
+      }
+      else
+      {
+        param_save_status = 3u;
+      }
+    }
+  }
 }
 
-RAM_FN static void AppPwm_UpdateHallSample(void)
+/* 霍尔状态真正跳变后的冷路径（每 60° 电角度最多一次）：测速、步序映射、CAL/自学习判据留在 Flash，
+   避免把大量低频代码及跨区跳板常驻 RAMCODE1。逻辑与原内联块逐行一致。 */
+static __forceinline void AppPwm_OnHallStateEdge(void)
+{
+  BoardSpd_OnHallEdge(g_board.hall_state, g_board.jeoseq_count);
+  s_step = S3_HallToStep(g_board.hall_state);
+  s_hall_state_last = g_board.hall_state;
+  if (s_state == APP_STATE_CAL)
+  {
+    uint8_t prev = s_cal_step_last;
+    if (prev != 0xFFu)
+    {
+      uint8_t delta = (uint8_t)(s_step + 6u - prev);
+      if (delta >= 6u)
+      {
+        delta = (uint8_t)(delta - 6u);
+      }
+      if ((delta == 1u) || (delta == 5u))
+      {
+        int8_t det = (delta == 1u) ? 1 : -1;
+        int8_t expected = (dir_inv != 0u) ? -1 : 1;
+
+        cal_hall_dir = det;
+        if (cal_hall_edges < 65535u)
+        {
+          cal_hall_edges++;
+        }
+        s_cal_last_edge_tick = g_board.jeoseq_count;
+        s_cal_edge_flag = 1u;
+        if (det != expected)
+        {
+          if (s_cal_mismatch_cnt < 255u)
+          {
+            s_cal_mismatch_cnt++;
+          }
+          cal_dir_mismatch = s_cal_mismatch_cnt;
+          if (s_cal_mismatch_cnt >= (uint8_t)MOTOR_CAL_DIR_MISMATCH_EDGES)
+          {
+            s_cal_stop_req = 1u;
+            s_cal_stop_code = CAL_RES_DIR_MISMATCH;
+          }
+        }
+        else
+        {
+          s_cal_mismatch_cnt = 0u;
+          cal_dir_mismatch = 0u;
+        }
+      }
+    }
+    s_cal_step_last = s_step;
+  }
+  if ((s_state == APP_STATE_LEARN) &&
+      (g_hall_learn_phase == HALL_LEARN_PHASE_SPIN))
+  {
+    int8_t ev = BoardHallCol_FeedEdge(g_board.hall_state,
+                                      g_board.jeoseq_count);
+    if (ev != 0) g_hall_learn_event = ev;
+  }
+}
+
+static void AppPwm_UpdateHallSample(void)
 {
   BoardHall_Poll();
   if (g_board.hall_valid == 0u)
@@ -2874,60 +3204,7 @@ RAM_FN static void AppPwm_UpdateHallSample(void)
   if ((s_hall_invalid == 0u) &&
       (g_board.hall_state != s_hall_state_last))
   {
-    BoardSpd_OnHallEdge(g_board.hall_state, g_board.jeoseq_count);
-    s_step = S3_HallToStep(g_board.hall_state);
-    s_hall_state_last = g_board.hall_state;
-    if (s_state == APP_STATE_CAL)
-    {
-      uint8_t prev = s_cal_step_last;
-      if (prev != 0xFFu)
-      {
-        uint8_t delta = (uint8_t)(s_step + 6u - prev);
-        if (delta >= 6u)
-        {
-          delta = (uint8_t)(delta - 6u);
-        }
-        if ((delta == 1u) || (delta == 5u))
-        {
-          int8_t det = (delta == 1u) ? 1 : -1;
-          int8_t expected = (dir_inv != 0u) ? -1 : 1;
-
-          cal_hall_dir = det;
-          if (cal_hall_edges < 65535u)
-          {
-            cal_hall_edges++;
-          }
-          s_cal_last_edge_tick = g_board.jeoseq_count;
-          s_cal_edge_flag = 1u;
-          if (det != expected)
-          {
-            if (s_cal_mismatch_cnt < 255u)
-            {
-              s_cal_mismatch_cnt++;
-            }
-            cal_dir_mismatch = s_cal_mismatch_cnt;
-            if (s_cal_mismatch_cnt >= (uint8_t)MOTOR_CAL_DIR_MISMATCH_EDGES)
-            {
-              s_cal_stop_req = 1u;
-              s_cal_stop_code = CAL_RES_DIR_MISMATCH;
-            }
-          }
-          else
-          {
-            s_cal_mismatch_cnt = 0u;
-            cal_dir_mismatch = 0u;
-          }
-        }
-      }
-      s_cal_step_last = s_step;
-    }
-    if ((s_state == APP_STATE_LEARN) &&
-        (g_hall_learn_phase == HALL_LEARN_PHASE_SPIN))
-    {
-      int8_t ev = BoardHallCol_FeedEdge(g_board.hall_state,
-                                        g_board.jeoseq_count);
-      if (ev != 0) g_hall_learn_event = ev;
-    }
+    AppPwm_OnHallStateEdge();
   }
 }
 
@@ -2983,7 +3260,7 @@ static void AppPwm_UpdateLearnCalAngle(void)
   }
 }
 
-RAM_HOT static void AppPwm_UpdateElectricalAngle(void)
+static void AppPwm_UpdateElectricalAngle(void)
 {
   if ((s_state == APP_STATE_LEARN) || (s_state == APP_STATE_CAL))
   {
@@ -3027,7 +3304,7 @@ RAM_HOT static void AppPwm_UpdateElectricalAngle(void)
   }
 }
 
-RAM_HOT void AppStage_OnPwmTick(void)
+void AppStage_OnPwmTick(void)
 {
   if ((run_req == 0u) || (g_board.moe_on == 0u) ||
       (g_board.ocp_latched != 0u) || (soft_oc != 0u))
@@ -3045,9 +3322,12 @@ RAM_HOT void AppStage_OnPwmTick(void)
 
 void AppStage_Loop(void)
 {
+  /* 后台循环及时消化边沿拍入队的测速事件，使 1ms 任务看到的边沿统计与原来一致 */
+  BoardSpd_DrainEdges();
   if (g_board.ms_flag != 0u)
   {
     g_board.ms_flag = 0u;
+    BoardSpd_DrainEdges();
     AppStage_On1ms();
   }
 
@@ -3061,18 +3341,28 @@ void AppStage_Loop(void)
 
   if (run_req != s_run_last)
   {
-    s_run_last = run_req;
     if (run_req != 0u)
     {
-      BoardComp_ClearFault();
-    }
-    if ((run_req != 0u) && (g_board.ocp_latched == 0u) &&
-        (soft_oc == 0u) && (udc_fault == 0u))
-    {
-      AppStage_Start();
+      if ((g_board.ocp_latched == 0u) && (soft_oc == 0u) &&
+          (udc_fault == 0u) && (udc_start_lock == 0u))
+      {
+        s_run_last = run_req;
+        BoardComp_ClearFault();
+        AppStage_Start();
+      }
+      else
+      {
+        /* Hold start request pending (keep s_run_last == 0) until Udc gates open,
+           so e.g. power-on run_req=1 starts cleanly once Vbus > LVP_REC_V stable. */
+        if (g_board.moe_on != 0u)
+        {
+          S3_StopSafe();
+        }
+      }
     }
     else
     {
+      s_run_last = 0u;
       S3_StopSafe();
     }
   }

@@ -106,36 +106,6 @@ void BoardIl_Reset(void)
 /*                           Clarke / Park 变换                                */
 /* -------------------------------------------------------------------------- */
 
-/**
- * @brief 相电流经 Clarke、Park 变换，得到旋转坐标系电流。
- * @param iu, iv 已扣除零偏的相电流；id, iq 为输出，单位均为 ADC 计数。
- * @param sin_q15, cos_q15 电角度 θ 的正弦、余弦，采用 Q15 定标。
- * @note 三相电流满足 Iu + Iv + Iw = 0，采用幅值不变变换。
- */
-RAM_HOT static void Il_ClarkePark(int16_t iu, int16_t iv,
-                                 int16_t sin_q15, int16_t cos_q15,
-                                 int16_t *id, int16_t *iq)
-{
-  int32_t clarke_u_term;
-  int16_t ialpha;
-  int16_t ibeta;
-
-  /* Iα = ⅔·(Iu - Iv/2 - Iw/2) = ⅔·(Iu + Iu/2) = Iu。 */
-  ialpha = iu;
-  /* Iβ = ⅔·(√3/2)·(Iv - Iw) = (Iu + 2·Iv)/√3。 */
-  clarke_u_term = (int32_t)ONE_DIV_SQRT3_Q16 * ((int32_t)iu + ((int32_t)iv << 1));
-  ibeta = (int16_t)(clarke_u_term >> 16);
-
-  /* Park：Id = Iα·cosθ + Iβ·sinθ，Iq = -Iα·sinθ + Iβ·cosθ */
-  *id = (int16_t)((((int32_t)ialpha * (int32_t)cos_q15) +
-                   ((int32_t)ibeta * (int32_t)sin_q15)) >> 15);
-  *iq = (int16_t)(((-(int32_t)ialpha * (int32_t)sin_q15) +
-                   ((int32_t)ibeta * (int32_t)cos_q15)) >> 15);
-#if (BOARD_IQ_SIGN < 0)
-  *iq = (int16_t)(-*iq);
-#endif
-}
-
 /* -------------------------------------------------------------------------- */
 /*                           矢量限幅与整数平方根                              */
 /* -------------------------------------------------------------------------- */
@@ -146,24 +116,19 @@ RAM_HOT static void Il_ClarkePark(int16_t iu, int16_t iv,
  * @note 令 Umax = BOARD_IL_PCT_MAX/2，满足 Ud² + Uq² ≤ Umax²。
  *       超限时：Uq = sign(Uq)·√(Umax² - Ud²)，仅此分支计算整数平方根。
  */
-RAM_FN static void Il_LimitVoltage(int32_t *ud_q15, int32_t *uq_q15)
+/* 整数平方根慢分支：仅圆域超限时调用（static __forceinline 随 BoardIl_Step 内联在 Flash） */
+static __forceinline int32_t Il_SqrtCircle(int32_t limit, int32_t ud_q15, int32_t uq_q15)
 {
-  const int32_t limit = (int32_t)(BOARD_IL_PCT_MAX >> 1);
   uint32_t room;
   uint32_t root;
   uint32_t bit;
 
-  /* Step 1: 单轴钳位，防止 Ud 或 Uq 各自越出 PI 的工作范围 */
-  if (*ud_q15 > limit) *ud_q15 = limit;
-  else if (*ud_q15 < -limit) *ud_q15 = -limit;
-  if (*uq_q15 > limit) *uq_q15 = limit;
-  else if (*uq_q15 < -limit) *uq_q15 = -limit;
+  room = (uint32_t)(limit * limit - ud_q15 * ud_q15);
+  if ((uint32_t)(uq_q15 * uq_q15) <= room)
+  {
+    return uq_q15;
+  }
 
-  /* Step 2: 圆域判断，只有超限时才跑平方根 */
-  room = (uint32_t)(limit * limit - *ud_q15 * *ud_q15);
-  if ((uint32_t)(*uq_q15 * *uq_q15) <= room) return;
-
-  /* Step 3: 整数 sqrt(room)，d 轴优先，只截 q 轴 */
   root = 0u;
   for (bit = 1u << 28; bit != 0u; bit >>= 2)
   {
@@ -177,7 +142,7 @@ RAM_FN static void Il_LimitVoltage(int32_t *ud_q15, int32_t *uq_q15)
       root >>= 1;
     }
   }
-  *uq_q15 = (*uq_q15 < 0) ? -(int32_t)root : (int32_t)root;
+  return (uq_q15 < 0) ? -(int32_t)root : (int32_t)root;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -196,15 +161,6 @@ RAM_FN static void Il_LimitVoltage(int32_t *ud_q15, int32_t *uq_q15)
  *
  * 定点实现：右移 15 是因 sin/cos 为 Q15，保持与正向 Park 同一标度。
  */
-RAM_HOT static void Il_InversePark(int16_t ud_q15, int16_t uq_q15,
-                                  int16_t sin_q15, int16_t cos_q15,
-                                  int16_t *ualpha, int16_t *ubeta)
-{
-  *ualpha = (int16_t)((((int32_t)ud_q15 * (int32_t)cos_q15) -
-                       ((int32_t)uq_q15 * (int32_t)sin_q15)) >> 15);
-  *ubeta = (int16_t)((((int32_t)ud_q15 * (int32_t)sin_q15) +
-                      ((int32_t)uq_q15 * (int32_t)cos_q15)) >> 15);
-}
 
 /* -------------------------------------------------------------------------- */
 /*                           解耦前馈子函数（可选编译）                        */
@@ -265,8 +221,9 @@ RAM_FN static int16_t Il_FilterFf(int16_t state, int16_t target)
   return state;
 }
 
-/* 放在 Flash（RAM_FN）中执行，避免增加 RAM_HOT 代码段占用；结果直接累加到 ud/uq。 */
-RAM_FN static void Il_DecoupleStep(int16_t id, int16_t iq, int32_t *ud_io, int32_t *uq_io)
+/* 前馈计算与滤波放在 Flash（RAM_FN）冷路径执行，前馈结果存入 s_ff_ud/s_ff_uq 由调用者读取；
+   不接收 ud/uq 指针参数，避免取局部变量地址导致主电流环变量无法常驻寄存器。 */
+RAM_FN static void Il_DecoupleStep(int16_t id, int16_t iq)
 {
   if (g_il.decouple_en != 0u)
   {
@@ -286,8 +243,6 @@ RAM_FN static void Il_DecoupleStep(int16_t id, int16_t iq, int32_t *ud_io, int32
   }
   g_il.ud_ff = s_ff_ud;
   g_il.uq_ff = s_ff_uq;
-  *ud_io += (int32_t)s_ff_ud;
-  *uq_io += (int32_t)s_ff_uq;
 }
 #endif
 
@@ -304,92 +259,123 @@ RAM_FN static void Il_DecoupleStep(int16_t id, int16_t iq, int32_t *ud_io, int32
  */
 /* Physical current PI in modulation Q15 units (no >>15 on ADC-count error).
    acc_q8 holds integrator voltage Q15 * 256; hard-clamped to the voltage limit. */
-RAM_HOT static int32_t Il_PiRaw(int32_t *acc_q8, int32_t err,
-                                 int32_t kp_q4, int32_t ki_q8)
+/* 单拍积分更新与限幅：纯值传参返回新积分值，调用者计算输出，避免指针取地址导致局部变量落栈 */
+static __forceinline int32_t Il_PiAccNext(int32_t acc_q8, int32_t err, int32_t ki_q8)
 {
   const int32_t lim_q8 = ((int32_t)(BOARD_IL_PCT_MAX >> 1)) << 8;
-  *acc_q8 += ki_q8 * err;
-  if (*acc_q8 > lim_q8)
+
+  acc_q8 += ki_q8 * err;
+  if (acc_q8 > lim_q8)
   {
-    *acc_q8 = lim_q8;
+    acc_q8 = lim_q8;
   }
-  else if (*acc_q8 < -lim_q8)
+  else if (acc_q8 < -lim_q8)
   {
-    *acc_q8 = -lim_q8;
+    acc_q8 = -lim_q8;
   }
-  return ((kp_q4 * err) >> 4) + (*acc_q8 >> 8);
+  return acc_q8;
 }
 
-RAM_HOT static void Il_WindupBack(int32_t *acc_q8, int32_t diff_q15)
+void BoardIl_Step(int16_t iu, int16_t iv, uint16_t electrical_angle_q16)
 {
   const int32_t lim_q8 = ((int32_t)(BOARD_IL_PCT_MAX >> 1)) << 8;
-  /* diff_q15 bounded by +-3*limit (~78642), *128 fits well inside int32 */
-  *acc_q8 += diff_q15 * (int32_t)BOARD_CUR_KC_Q8_GAIN;
-  if (*acc_q8 > lim_q8)
-  {
-    *acc_q8 = lim_q8;
-  }
-  else if (*acc_q8 < -lim_q8)
-  {
-    *acc_q8 = -lim_q8;
-  }
-}
-
-RAM_HOT void BoardIl_Step(int16_t iu, int16_t iv, uint16_t electrical_angle_q16)
-{
+  const int32_t limit = (int32_t)(BOARD_IL_PCT_MAX >> 1);
   int32_t sin_cos_pack;
   int16_t sin_q15;
   int16_t cos_q15;
   int16_t id;
   int16_t iq;
+  int32_t int_id;
+  int32_t int_iq;
   int32_t ud_q15;
   int32_t uq_q15;
   int32_t ud_requested;
   int32_t uq_requested;
+  int32_t diff_q15;
   int16_t ualpha;
   int16_t ubeta;
   int32_t kp_q4;
   int32_t ki_q8;
 
-  /* ---- Step 1: sin/cos + Clarke/Park ---- */
-  sin_cos_pack = BoardSvm_CalSinCos((int16_t)electrical_angle_q16);
+  /* ---- Step 1: sin/cos + Clarke/Park（纯局部值运算，不取地址） ---- */
+  sin_cos_pack = BoardSvm_CalSinCosFast((int16_t)electrical_angle_q16);
   sin_q15 = (int16_t)(sin_cos_pack >> 16);
   cos_q15 = (int16_t)(sin_cos_pack & 0xFFFF);
 
-  Il_ClarkePark(iu, iv, sin_q15, cos_q15, &id, &iq);
+  {
+    int32_t clarke_u_term = (int32_t)ONE_DIV_SQRT3_Q16 * ((int32_t)iu + ((int32_t)iv << 1));
+    int32_t ibeta = (int16_t)(clarke_u_term >> 16);
+    int32_t ialpha = (int32_t)iu;
+    id = (int16_t)((ialpha * (int32_t)cos_q15 + ibeta * (int32_t)sin_q15) >> 15);
+    iq = (int16_t)((-(int32_t)ialpha * (int32_t)sin_q15 + ibeta * (int32_t)cos_q15) >> 15);
+  }
+#if (BOARD_IQ_SIGN < 0)
+  iq = (int16_t)(-iq);
+#endif
   g_il.id = id;
   g_il.iq = iq;
 
-  /* ---- Step 2: 两路 PI（物理整定增益，1ms 内不变，进 ISR 读一次局部缓存） ---- */
+  /* ---- Step 2: 两路 PI（纯值积分更新，末尾一次性写回静态积分器） ---- */
   kp_q4 = cur_kp_q4;
   ki_q8 = cur_ki_q8;
-  ud_q15 = Il_PiRaw(&s_int_id_q8, (int32_t)g_il.id_ref - (int32_t)id, kp_q4, ki_q8);
-  uq_q15 = Il_PiRaw(&s_int_iq_q8, (int32_t)g_il.iq_ref - (int32_t)iq, kp_q4, ki_q8);
+  int_id = s_int_id_q8;
+  int_iq = s_int_iq_q8;
+  {
+    int32_t err_id = (int32_t)g_il.id_ref - (int32_t)id;
+    int32_t err_iq = (int32_t)g_il.iq_ref - (int32_t)iq;
+    int_id = Il_PiAccNext(int_id, err_id, ki_q8);
+    int_iq = Il_PiAccNext(int_iq, err_iq, ki_q8);
+    ud_q15 = ((kp_q4 * err_id) >> 4) + (int_id >> 8);
+    uq_q15 = ((kp_q4 * err_iq) >> 4) + (int_iq >> 8);
+  }
   g_il.ud_ff = 0;
   g_il.uq_ff = 0;
 
 #if (BOARD_DECOUPLE_EN != 0)
-  /* 3. 交叉耦合补偿：Ud_ff = -ωe·Lq·Iq，Uq_ff = +ωe·Ld·Id（不含反电动势 ψ 项）。
-   *    计算与滤波在 Flash 子函数 Il_DecoupleStep 内完成，关闭使能后前馈平滑衰减至零。
+  /* 3. 交叉耦合补偿：关闭使能且前馈滤波已精确归零时（Il_FilterFf 目标为 0 会收敛并保持精确 0），
+   *    输出恒为 0，直接跳过 Flash 子函数调用；开启解耦或滤波尚未归零时按原逻辑平滑衰减。
    */
-  Il_DecoupleStep(id, iq, &ud_q15, &uq_q15);
+  if ((g_il.decouple_en != 0u) || (s_ff_ud != 0) || (s_ff_uq != 0))
+  {
+    Il_DecoupleStep(id, iq);
+    ud_q15 += (int32_t)s_ff_ud;
+    uq_q15 += (int32_t)s_ff_uq;
+  }
 #endif
 
-  /* ---- Step 4: 矢量限幅 ----
-   * PI 各自已 clamp 到 ±26214；前馈也独立限幅。
-   * 合成后再做一次圆域限幅，保证 SVM 输入落在线性区。
-   */
+  /* ---- Step 4: 矢量限幅（先记录请求值，再内联单轴钳位 + 圆域判断，保证回灌差额一致） ---- */
   ud_requested = ud_q15;
   uq_requested = uq_q15;
-  Il_LimitVoltage(&ud_q15, &uq_q15);
+  if (ud_q15 > limit) ud_q15 = limit;
+  else if (ud_q15 < -limit) ud_q15 = -limit;
+  if (uq_q15 > limit) uq_q15 = limit;
+  else if (uq_q15 < -limit) uq_q15 = -limit;
+  uq_q15 = Il_SqrtCircle(limit, ud_q15, uq_q15);
 
-  /* 5. 抗饱和：限幅后的电压与请求电压的差额回灌积分器（Q8 域）。 */
-  Il_WindupBack(&s_int_id_q8, ud_q15 - ud_requested);
-  Il_WindupBack(&s_int_iq_q8, uq_q15 - uq_requested);
+  /* 5. 抗饱和回灌：仅当限幅器实际修改了 ud 或 uq（diff != 0）时才执行。
+   *    diff==0 时原逻辑加 0 且积分器本就已钳位在 ±lim_q8 内，跳过严格等价。
+   */
+  diff_q15 = ud_q15 - ud_requested;
+  if (diff_q15 != 0)
+  {
+    int_id += (diff_q15 << 7);
+    if (int_id > lim_q8) int_id = lim_q8;
+    else if (int_id < -lim_q8) int_id = -lim_q8;
+  }
+  diff_q15 = uq_q15 - uq_requested;
+  if (diff_q15 != 0)
+  {
+    int_iq += (diff_q15 << 7);
+    if (int_iq > lim_q8) int_iq = lim_q8;
+    else if (int_iq < -lim_q8) int_iq = -lim_q8;
+  }
+  s_int_id_q8 = int_id;
+  s_int_iq_q8 = int_iq;
   g_il.ud_q15 = (int16_t)ud_q15;
   g_il.uq_q15 = (int16_t)uq_q15;
 
-  /* ---- Step 6: 反 Park + SVM ---- */
-  Il_InversePark((int16_t)ud_q15, (int16_t)uq_q15, sin_q15, cos_q15, &ualpha, &ubeta);
-  BoardSvm_UsOutAB(ualpha, ubeta);
+  /* ---- Step 6: 反 Park（内联）+ SVM ---- */
+  ualpha = (int16_t)(((int32_t)(int16_t)ud_q15 * cos_q15 - (int32_t)(int16_t)uq_q15 * sin_q15) >> 15);
+  ubeta = (int16_t)(((int32_t)(int16_t)ud_q15 * sin_q15 + (int32_t)(int16_t)uq_q15 * cos_q15) >> 15);
+  BoardSvm_UsOutABFast(ualpha, ubeta);
 }

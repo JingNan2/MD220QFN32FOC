@@ -1,21 +1,11 @@
-; *************************************************************
-; Scatter file: hybrid hot ISR path (section RAMCODE1) in SRAM
-; 4KB SRAM layout:
-;   0x20000000..0x20000900 : RW + ZI (incl. 1KB snapshot + 640B stack)
-;   0x20000900..0x20001000 : RAMCODE1 (1792B zero-wait hot control code)
-; *************************************************************
-
-LR_IROM1 0x08000000 0x00006E00  {    ; load region size_region
-  ER_IROM1 0x08000000 0x00006E00  {  ; load address = execution address
+LR_IROM1 0x08000000 0x00006E00  {
+  ER_IROM1 0x08000000 0x00006E00  {
    *.o (RESET, +First)
    *(InRoot$$Sections)
    .ANY (+RO)
    .ANY (+XO)
   }
-  RW_IRAM1 0x20000000 0x00000900  {
+  RW_IRAM1 0x20000000 0x00001000  {
    .ANY (+RW +ZI)
-  }
-  RW_IRAM2 0x20000900 0x00000700  {
-   *.o (RAMCODE1)
   }
 }

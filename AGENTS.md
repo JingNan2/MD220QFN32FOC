@@ -10,7 +10,7 @@
   Flash 28KB（0x08000000 起），SRAM 4KB。
 - 编译器：Keil MDK AC5（ARMCC v5）。工程文件：`MDK-ARM/HallFOC_MD220_optimized.uvprojx`。
 - 分散加载文件：工程固定使用 `MDK-ARM/HallFOC_MD220_ram.sct`（不是 Objects 自动生成的那个）。
-  RAMCODE1 段位于 0x20000600，大小 2.5KB，ISR 热函数放这里从 SRAM 零等待执行。
+  当前定版为纯 Flash 运行（.sct 已去掉 RW_IRAM2 / RAMCODE1 段，无函数挂 RAM_HOT），RW_IRAM1 为 0x20000000..0x20001000（24kHz 重拍优化后实占 1176B：数据+512B 栈+80B 边沿队列，Stack_Size=0x200），其余约 2.9KB SRAM 全空闲。
 - CLI 编译命令（在 MDK-ARM 目录执行，Git Bash 注意 bash 的 `type` 不是查看文件命令，用 `cat`）：
   ```bash
   cd "F:/File/YS32/Project/MD220QFN32FOC-main/MDK-ARM"
@@ -37,11 +37,11 @@
 ## 3. 硬件资源分配
 
 - TIM1：三相互补 PWM（CH1/2/3），OC4 触发 ADC 注入；COMP2 → TIM1 Break 硬件过流。
-- PWM：16kHz，中心对齐，`BOARD_PWM_PERIOD = 1500`，死区 0.45us ≈ 21~22 计数（宏按 float 截断为 21）。
+- PWM：当前 24kHz 重拍优化定版（`MOTOR_PWM_KHZ=24`，中心对齐 `BOARD_PWM_PERIOD=1000`，单拍预算 2000 cycles；3000rpm 纯 Flash 实测普通拍中位 ~1391 cycles、边沿重拍峰值 ~1915 cycles，`isr_ovf_cnt` 30s 增量=0，`jeoseq/systick`≈24.0，转速 std ~2.9rpm。关键改动：①`board_adc.c` 读完 JDR 后立即清 JEOSEQ 防长中断合并丢拍；②`board_spd.c` 霍尔边沿 ISR 只入队 16 项无锁环形队列（存精确 `jeoseq_count`），测速窗口/EMA/扇区宽度统计移到后台 `BoardSpd_DrainEdges`（`AppStage_Loop` 与 `BoardSpd_On1ms` 调用，入队时间戳算 dt 故结果与即时处理一致）；③`HallInterpEdgeReset` 强制内联进 `HallAngInterpRaw`，`w_old` 用局部 `w_old_prev` 在**覆盖** `s_cur_width_q16` 之前取出（严禁在 `s_cur_width_q16 = base_next - base` 之后再读它当上一扇区宽度——2026-12-30 曾因读晚一步使斜率分子分母错位一扇区，`s_advance_q16` 在 376~447 跳、电流 3 次谐波飙到 37%，修复后 adv 稳定 403~416、THD 45.5%→26.2%、`iu` 峰峰值 0.947A→0.742A，优于对照纯 SRAM 16kHz 版 THD 32.4%）；④`board_qmath.h` `BoardQ_RecipQ20Fast` 二分归一化内联（全量 0..65535 与原版逐位一致），SVM 以 `board_svm.h` 中 `BoardSvm_CalSinCosFast`/`BoardSvm_UsOutABFast` 内联进纯 Flash `BoardIl_Step`。注意：把 IL/霍尔放 RAM 的试验曾引发 iq_ref/转速振荡，故维持纯 Flash。16kHz 原配置（`MOTOR_PWM_KHZ=16`、`BOARD_PWM_PERIOD=1500`、预算 3000）与基线备份见 `backup_pre_pwm24k_20261230/`，24kHz 优化定版源码备份在其子目录 `final24k_edge_opt/`）；FG 滑行积分比例已改为 `FG_COAST_NUM/FG_COAST_DEN = 2048/(1875*BOARD_PWM_FREQ_KHZ)` 随载波频率自动同步（16kHz 等价原 1024/15000，24kHz 不再硬编码 /15000）；死区 0.45us ≈ 21~22 计数。
 - ADC：3 路注入，采样顺序 `JDR3=Udc(ADC_Channel_2)`、`JDR4=Iu(OPA1)`、`JDR5=Iv(OPA2)`；只采两相，`iw = -(iu+iv)`。
   零偏在 `BoardAdc_CaptureOffset()`（256 次采样）获取。
 - Hall 输入：HU=PF1，HV=PF0，HW=PB9（内部上拉，状态编码 `u|(v<<1)|(w<<2)`）。
-- UART：正常 FOC 不使用串口（调试用 jlinkscope/SWD）。`board_uart.c/h` 仅保留 `BoardUart_Init` / `BoardUart_PutChar` / `BoardUart_PutStr` 接口，无任何调用方，链接时被完全剔除。
+- UART / FG：正常 FOC 不使用串口（调试用 jlinkscope/SWD）。**PB3（QFN32 第 26 脚，UART1_TX AF2，板上网络名 `FG_mcu`，经 R26=1kΩ 直连 XH-4PWB J1 第 4 脚 `FG`）默认用作 FG 转速脉冲输出**（`board_fg.c/h`，参数 `MOTOR_FG_EN/PPR/MIN_RPM/OPEN_DRAIN` 在 `motor_param.h`）。默认 `MOTOR_FG_POS_LOCK_EN=1` 为**转子电角度锁相**：在 ADC 中断（16kHz，`BoardFg_OnPwmAngle(s_angle_q16)`）按 FOC 电角度增量×PPR/极对数推进 FG 相位，`MOTOR_FG_PHASE_DEG10` 设定上升沿电角度（默认 0°），滑行(MOE=0)时退化为按实测 `speed_fb_rpm` 积分，每机械转严格 PPR 脉冲，TIM3 不占用；设 `MOTOR_FG_POS_LOCK_EN=0` 退回原 TIM3 定时器方案（ARR 预装载按 `speed_fb_rpm` 翻转）。两种模式停转/低于 `MOTOR_FG_MIN_RPM` 均保持高电平。使能 FG 时禁止同时调用 `BoardUart_Init`（引脚冲突）；`MOTOR_FG_EN=0` 时 PB3 恢复为上拉输入。`board_uart.c/h` 仍仅保留调试接口、无调用方。
 - 计时统计：TIM14 @ 48MHz（`tim14_dms` 每 1ms 增量，健康值恒为 48000）。
 
 ## 4. 三层时间线（控制执行位置）
@@ -123,14 +123,16 @@
 - 保护一览：
   - 硬件 OCP：COMP2（阈值 `MOTOR_SHORT_VREF_N8` 档 n/8 Vref，滤波 96）→ TIM1 Break 立即封 MOE。**当前 `MOTOR_OCP_RECOVER_EN=0`（调参期过流即停机锁死，`stop_reason=6`）**；改回 1 时自动重试，80ms 确认恢复，最多 5 次（连续健康 1s 清零计数），超限停机 `stop_reason=2`。
   - 软件 OC：`MOTOR_SOFT_OC_ENABLE=0`（当前关闭）。
-  - Udc：OVP 28V / 恢复 27V，LVP 10V / 恢复 11V，持续 5ms 触发，恢复后稳定 200ms 清除；`MOTOR_UDC_AUTO_RESTART=1` 时自动恢复 `run_req=1`（仅 `spd_ref>0` 且非 CAL）。
+  - 缺相保护（`App1ms_ServicePhaseLoss()`，1ms 主循环纯整数无除法）：近零带判据为 `|ix|*K < Iref`（Iref 为 `id_ref/iq_ref` 矢量幅值 `max+3/8*min` 近似，且须 `Iref >= MIN_CURR_A`(默认 0.12A，约 49 counts；实测 0.40A 会高于空载 iq_ref 导致豁免屏蔽)）。锁定候选相后**只盯该相自己的电流**是否持续处于近零带，连续满足 `MOTOR_PHASE_LOSS_MS`(默认 100ms) 报 `FAULT_PHASE_LOSS=9`、`stop_reason=9` 并 `S3_StopSafe()` 锁存停机（不自动重试）。正常过零时该相电流很快恢复幅值即清零，故不同相的过零点不会串联。`MOTOR_PHASE_LOSS_CURR_K`（默认 4）**越小越灵敏**（K=3/100ms 在 2 对极约 36rpm 以上不误报，K=4 约 27rpm 以上）。豁免 CAL/LEARN/IDLE、I-f 对齐段、锁相保持段、零速停机收尾段。观测 `phase_loss_phase`（0=U,1=V,2=W,3=多相,0xFF=无）与 `phase_loss_ms`。
+  - 实机验证（2026-12-30，3000rpm 空载拔 V 相，`MIN_CURR_A=0.12f`）：拔线后 0ms 豁免空等立即锁相（iq_ref=120 counts≈0.29A > 0.12A），**约 102ms**（95~110ms）触发 `fault_code=9`/`stop_reason=9`/`fault_flags=0x200`、`phase_loss_phase=1` 并锁存停机（旧 0.40A 门槛实测约 831ms）；启动 I-f 对齐/加速段 `phase_loss_ms` 瞬时峰值仅 23ms 即清零，3000rpm 稳态拔线前峰值 ≤7ms，无误触发。
+  - Udc（2026-12-30 起完成回差恢复闭环，实现在 `App1ms_ServiceUdc()`）：**OVP 28V 触发 / 27V 恢复**（27~28V 回差区保持闭锁，须降到 27V 以下连续稳定 `MOTOR_UDC_RECOVER_MS`=200ms 才清 OVP），触发持续 5ms，运行/停机态均监测；**LVP 10V 触发 / 11V 恢复**（10~11V 回差区保持闭锁）：运行中跌破 10V 持续 5ms 报 `FAULT_LVP` 停机锁存，停机/上电态跌破 10V 只置 `udc_start_lock=1`（欠压启动闭锁，不报故障码）；闭锁期间母线须升到 11V 以上稳定 200ms 才解锁（LVP 故障恢复与解锁同拍释放）。闭锁未解除时 `run_req=1` 无法强启（纯欠压启动闭锁期发的 `run_req=1` 会挂起、解锁后自动启动；已报故障码期间发的 `run_req=1` 会被清回 0，需恢复后重新发）。恢复只清对应的 `fault_code`/`stop_reason`，不误清其它故障；`fault_flags` 历史位图保留。`AppStage_Start()` 不再越权清 `udc_fault`。`MOTOR_UDC_AUTO_RESTART=1` 时恢复后自动恢复 `run_req=1`（仅 `spd_ref>0`、非 CAL、`udc_start_lock=0`）。上电默认 `udc_start_lock=1`，母线升至 11V 稳定 200ms 后解锁（上电自启动约顺延 200ms）。
 - 故障码 `fault_code` / `stop_reason`：
-  - `FaultCode_t`：0 无，1 OCP_HW，2 OCP_SW，3 HALL_LOST，4 ISR_OVF，5 RETRY_LIMIT，6 OVP，7 LVP，8 STALL。`fault_flags` 为历史位图，恢复不清。
-  - `stop_reason`：1 软 OC，2 OCP 重试超限，3 OVP，4 LVP，5 堵转，6 OCP 锁定，7 零速停机，8 校准模式停止。
+  - `FaultCode_t`：0 无，1 OCP_HW，2 OCP_SW，3 HALL_LOST，4 ISR_OVF，5 RETRY_LIMIT，6 OVP，7 LVP，8 STALL，9 PHASE_LOSS（缺相，`fault_flags` 对应位 0x200）。`fault_flags` 为历史位图，恢复不清。
+  - `stop_reason`：1 软 OC，2 OCP 重试超限，3 OVP，4 LVP，5 堵转，6 OCP 锁定，7 零速停机，8 校准模式停止，9 缺相保护。
 
 ## 8. 电流环解耦前馈
 
-编译宏 `MOTOR_DECOUPLE_EN = 1`（`motor_param.h` 3b 节）编入解耦代码；电感统一引用 3 节唯一的 `MOTOR_PHASE_L_MH`（原 `MOTOR_LD_MH`/`MOTOR_LQ_MH` 已删除，表贴电机 Ld≈Lq 不重复维护）。
+编译宏 `MOTOR_DECOUPLE_EN = 0`（`motor_param.h` 3b 节，Plan A 起默认裁掉省 60B SRAM；改回 1 才编入解耦代码，`decouple_user_en` 变量仍保留供 Web 读写）；电感统一引用 3 节唯一的 `MOTOR_PHASE_L_MH`（原 `MOTOR_LD_MH`/`MOTOR_LQ_MH` 已删除，表贴电机 Ld≈Lq 不重复维护）。
 每 1ms 按实测 Udc（`g_board.udc_raw`）计算 `ωe·Lq`、`ωe·Ld` 的 Q16 系数（**只补交叉耦合项，不含反电动势 ψ 项**），
 ISR 里 `ud_ff = -ωe·Lq·iq`、`uq_ff = +ωe·Ld·id`，独立限 ±8192，带 1/8 速率平滑滤波。
 为节省 `RAM_HOT`（`RW_IRAM2` 上限 0x700）空间，计算/滤波/累加主体放在 Flash 子函数 `Il_DecoupleStep`（`RAM_FN`），`BoardIl_Step` 内仅一行调用。
@@ -208,3 +210,21 @@ ovf, cycm, hall, edge, ocnt, t14, jps, st, sen, moe, ocp, soc, sr, ioc, ph, flt,
   - 顺序自学习：触发/中止手转或通电自学习，实时显示圈数/边沿/候选顺序箭头图，手动输入顺序（如 `1,5,4,6,2,3`）生成 `packed`，应用到 RAM 或写入 Flash（写前强制停机并等转速≤30rpm）。
   - 角度核对：实时显示控制电角度 `dbg_angle_q16`、原始霍尔插值角 `dbg_hall_raw_q16`、补偿后霍尔角 `dbg_hall_angle_q16` 及差值曲线、`ud_q15`、CAL `cal_zero_mean_q16` 均值（ISR 环绕安全累加，`cal_zero_n` 计数）、6 扇区实测宽度表与运行时 `hall_sector_comp_en` 开关。
   - 自动生成补偿参数：后台线程跑 `zero_coarse`（CAL 强拖粗零偏）/ `ud_fine`（闭环在线扫 `hall_compensation` 使均值 `ud_q15≈0`，可正反向平均）/ `geometry`（稳态宽度生成 `ofs/scale`）/ `full_auto`（顺序→粗零偏→精调→几何一键全流程）。任务开始快照原参数，**成功才留在 RAM，失败/取消自动回滚并停机**，所有分支 `finally` 强制 `run_req=0` 并确认 `moe_on=0`，Flash 只在用户显式勾选/点击时写入。支持导出 `MOTOR_HALL_COMPENSATION` / `s_step_map` C 代码。离线自检：`python web_server.py --selftest --port 8799`（用含 numpy 的 Python312 解释器，不占 J-Link）。
+- **Web 工作台升级（2026-12-30）**：新增 `web_static/workbench.css` / `workbench.js`，左侧分「通道 / 调参 / 采集 / 工程」。子图标题左侧「⠿ 拖出」可把单图移到独立窗口（Ctrl 拖动=复制），后端 `clone_view` 同时克隆实时配置或快照/回放数据；调参台支持搜索、收藏、步进、批量写、任意 AXF 变量与 JSON 导入导出。工程页通过 `KeilBuildManager` 调 UV4 CLI，支持 `build_status/build_config/build_start/build_cancel`，动作 `build/rebuild/flash/build_flash/rebuild_flash`；烧录前自动 `run_req=0`、等 MOE=0 且 |rpm|≤20、释放 J-Link，烧录后重载符号并重连，只有用户勾选才恢复原运行状态。已实测 Web 编译与完整烧录链路通过（0 Error/0 Warning、Verify OK、恢复 3000rpm）。备份后缀 `.bak_workbench`，详细用法见 `PC_Tools/jlink_scope/README.md`。
+
+- **16kHz 快照编译开关 MOTOR_SNAP_EN（motor_param.h 第8节，默认 0）**：MOTOR_SNAP_EN=0 时 board_adc.c/.h 中 g_snap_data（1024B）及全部快照控制变量、Snap_ReadSrc/Snap_IsrTick 和 ADC ISR 内调用均不参与编译。实测 =0：Code=20324、RW+ZI=1240B（较开启省 1056B SRAM、Flash Code 少 624B），RW_IRAM1 余量由 8B 增至 1064B；=1：Code=20948、RW+ZI=2296B，快照完整恢复。两种状态均 0E0W。网页端无需改 JS：web_server.py 按 axf 中是否有 g_snap_data/g_snap_cmd 自动设置 snap_supported（关闭时快照面板自动禁用，普通 J-Link 轮询曲线不受影响），cmd_snap_capture 缺符号时报错提示开启宏。改动宏烧录后务必在网页点「载入符号」刷新变量地址（快照变量删除后其后 RAM 符号地址前移）。
+
+- **16kHz ISR 周期优化（2026-12-30）**：针对实测典型 isr_cyc_last≈1635（偶发霍尔边沿拍 2656）优化。①board_il.c：Clarke/Park/反Park/PI/矢量限幅/抗饱和回灌用 static __forceinline 内联进 RAM_HOT 的 BoardIl_Step，积分器先读局部寄存器算完一次写回 s_int_id_q8/s_int_iq_q8；先记录 ud_requested 再单轴钳位（保持原回灌差额）；diff==0 时跳过回灌（原逻辑加0且积分已限幅，等价）；解耦在 decouple_en==0 且 s_ff_ud==0 且 s_ff_uq==0（Il_FilterFf 目标0精确收敛）时整体跳过 Flash 的 Il_DecoupleStep，Il_DecoupleStep 改为只写 s_ff_ud/s_ff_uq 不接收 ud/uq 指针（避免局部变量取地址压栈）。②board_svm.c：Svm_InverseClarke/ZeroSequence/PhaseToCcr 全部 static __forceinline（注意 AC5 在 oTime=0 下普通 static __inline 对多分支函数不内联，会落到 Flash 产生跨区 veneer），先算好三路 CCR 再按原顺序调 BoardPwm_EnableAll→BoardPwm_SetCompareUVW。③board_adc.c：Adc_ReadInjected/Adc_UpdateCurrents/Adc_TrackBudget __forceinline，TIM14 直接读寄存器。④霍尔快/冷路径拆分：board_hall.c 的 BoardHall_Poll 改 RAM_HOT；app_stage.c 的 AppPwm_UpdateHallSample 改 RAM_HOT 仅保留快路径（20条指令），霍尔跳变后的测速/CAL/LEARN 拆到 Flash 的 RAM_FN AppPwm_OnHallStateEdge（逻辑逐行未动），避免在 RAM 里生成 144B 跨区跳板。未改 .sct、未改 oTime、未动保护/限幅阈值。验证：UV4 0E0W，Code=20280、RW_IRAM1=0x4D8(1240B) 不变、RW_IRAM2=0x69C(1692B/1792B，余100B，MOTOR_SNAP_EN=1 也可链接)；Python 20 万组边界差分仿真新旧公式逐位一致。备份 backup_pre_isr_opt_20261230/。烧录后实测 isr_cyc_last/isr_cyc_max 验证收益。
+- **RAM Plan A「性价比王」优化（2026-12-30 晚，已编译 0E0W）**：目标“少量 ISR 时间换大量 SRAM”，保留功能不裁自学习/CAL。①`RAM_HOT` 从以下函数移除（回 Flash 执行）：`app_stage.c` 的 `HallAngInterpRaw`、`AppPwm_UpdateHallSample`、`AppPwm_UpdateElectricalAngle`、`AppStage_OnPwmTick`，`board_hall.c` 的 `BoardHall_Poll`；`RAM_HOT` 仅剩 `BoardAdc_IRQHandler`(134B)、`BoardIl_Step`(384B)、`BoardSvm_CalSinCos`(72B)、`BoardSvm_UsOutAB`(200B) 四个核心函数（函数体合计 790B）。②`MOTOR_DECOUPLE_EN` 由 1 改 0（彻底裁掉解耦，省 60B SRAM + Flash；Web `decouple_user_en` 变量保留，需勾选生效须先把宏改回 1）。③`BoardPwm_SetCompareUVW/EnableAll`（移入 `board_pwm.h`）与 `BoardIsrTim_Cnt/Delta`（移入 `board_isrtim.h`）改为 `static __forceinline`，从 `.c` 删除实体，RAM 与 Flash 调用点均直接展开无 veneer。④启动文件 `startup_ys32md220.s` 的 `Stack_Size` 由 0x280(640B) 降为 0x200(512B)：`--info=stack` 实测 main 最大链 224B（自学习写 Flash 链）、ADC ISR 链 144B(+32B 硬件帧)，加优先级 0 刹车中断嵌套最坏约 456B < 512B（余约 56B）。⑤实测链接尺寸（MOTOR_SNAP_EN=0）：Code=19792 RO=1492 RW=388 ZI=716，ROM=21356B(20.86KB)；RW_IRAM1=0x450(1104B/2304B，余1200B)，RW_IRAM2=0x374(884B/1792B，余908B)，总 SRAM 占用 1988B(48.5%，原 2932B/71.6%，省 944B)，物理空闲 2108B。附带收益：MOTOR_SNAP_EN=1 现在也能 0E0W 链接（IRAM1=0x870 余 144B）。备份 `backup_pre_ram_planA_20261230/`。烧录后需网页点「载入符号」，并实测 `isr_cyc_last`（预估普通拍 1150~1300 cycles）与 `isr_cyc_max`（预算 3000）。
+
+- **结构体对齐重排（2026-12-30 22:15）**：`board_ctx.h` 的 `BoardCtx_t`（`g_board`）按 4B→2B→1B 对齐重排字段（含 iu/iv/iw 共 12 个 2B 字段），尺寸由 60B（内部空洞 9B）降为 52B（仅末尾 3B 对齐补齐），字段名/类型/volatile 均未改，初始化用 `memset(&g_board,0,sizeof)` 不受影响。编译 0E0W，RW_IRAM1=0x448(1096B)，总 SRAM 1980B(48.34%)，ROM 仍 21356B。注意：`g_board` 成员偏移已变，烧录后网页必须点「载入符号」。另外清理了 `board_hall.c` 顶部用户临时粘贴的 `struct a` 位域草稿（语法错误且未使用，原样备份在 `backup_pre_struct_reorder_20261230/User/src/board_hall.c`）。备份目录 `backup_pre_struct_reorder_20261230/`。
+
+- **RAMCODE1 逐项搬回 Flash 实验①（2026-12-30 22:24，已烧录实测）**：用户授权 AI 直接编译并用 `UV4.exe -f "<uvprojx>" -t HallFOC_MD220 -o flash.log` 烧录（Erase Sectors，自动 Verify OK 并运行；烧前须网页 J-Link 停机并 `disconnect` 释放 J-Link，烧后 `connect`+`load_symbols` 重载符号）。注意：勿用 `JLink.exe -device Cortex-M0 loadfile`（无 YS32 Flash Loader，报 Writing target memory failed）。实验①将 `board_adc.c` 的 `BoardAdc_IRQHandler` 去掉 `RAM_HOT`（仅改这一处），全量编译 0E0W：RW_IRAM1=1096B、RW_IRAM2=704B(0x2C0)，总 SRAM 由 1980B 降至 **1800B（省 180B，占 4KB 的 43.95%）**，ROM 由 21356B 降至 **21320B（-36B）**。3000rpm 实机实测：普通拍中位数由 **1239 → 1262 cycles**（仅 +23 cycles，1256~1264 集中分布），清零 `isr_cyc_max` 观察 6s 峰值由 **2247 → 2270 cycles**（+23 cycles，占 3000 预算 75.7%），`isr_ovf=0`、`isr_ovf_cnt=0`、`fault_code=0`。备份 `backup_pre_isr_to_flash_20261230/`。剩余 RAM 热代码：BoardIl_Step（IRAM2 约 408B）与 SVM CalSinCos+UsOutAB（约 296B）。
+
+- **RAMCODE1 全部组合实机烧录对比并定版 C3 全 Flash（2026-12-30 22:30，最终定版已烧录验证）**：AI 自动完成 4 组合+前 2 档共 6 组真编译、真烧录（`UV4 -f`）、3000rpm 实测（普通拍取约 230~241 次采样中位数，峰值清零 `isr_cyc_max` 后测 5~6s）：
+  ①P0 Plan A 基线（RAM 留 ADC_ISR+Il_Step+SVM）：IRAM2=884B，总 SRAM=1980B(48.34%)，ROM=21356B，普通拍中位 1239，峰值 2247(74.9%)。
+  ②S0 ADC ISR 壳层回 Flash：IRAM2=704B，总 SRAM=1800B(43.95%)，ROM=21320B，中位 1262(+23)，峰值 2270(+23)。
+  ③C1 再移 UsOutAB 回 Flash（RAM 剩 Il_Step+CalSinCos）：IRAM2=500B，总 SRAM=1596B(38.96%)，ROM=21336B，中位 1357，峰值 2367(78.9%)。
+  ④C2 SVM 全回 Flash（RAM 只剩 Il_Step）：IRAM2=432B，总 SRAM=1528B(37.30%)，ROM=21348B，中位 1390，峰值 2397(79.9%)。
+  ⑤C4 仅 Il_Step 回 Flash（RAM 只剩 SVM）：IRAM2=296B，总 SRAM=1392B(33.98%)，ROM=21332B，中位 1434，峰值 2442(81.4%)。
+  ⑥C3 全 Flash（IRAM2=0B，RAM 热代码清零）：总 SRAM=**1096B(26.76%)**，ROM=**21292B(最小)**，普通拍中位 **1488**（终验定版实测 1485，min 1479，p95 1501），清零后峰值 **2497 cycles(83.2%，余 503 cycles)**，`isr_ovf=0`、`isr_ovf_cnt=0`、`fault_code=0`、转速波动 ±0.3rpm。边际收益分析：C4→C3 再省 296B 仅多花 ~54 cycles（每省 1B 仅花 0.18 cycles），而 C4 相对 C3 留 296B 只换回 54 cycles，故 C3 性价比最高、最接近官方内存模型。定版处理：`HallFOC_MD220_ram.sct` 去掉 `RW_IRAM2` 段（`RW_IRAM1` 上限设为 0x1000），消除空段 L6314W 警告，全量重建 **0E0W**；源码中原 4 个 `RAM_HOT` 均已移除（`RAM_HOT` 宏与 `.sct` 注释内恢复方法保留，便于日后 A/B）。所有配置自学习/测速/保护功能与阈值均未改动。定版备份 `backup_pre_isr_allflash_20261230/`（恢复混合模式可从这里或 `backup_pre_ram_planA_20261230/` 找回）。原始数据存工作区 `isr_ram_move_sweep.json` 与 `isr_ram_tradeoff_final.csv`。
