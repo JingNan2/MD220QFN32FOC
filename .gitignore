@@ -34,3 +34,8 @@ PC_Tools/jlink_scope/.web_endpoint.json
 PC_Tools/jlink_scope/*.csv
 PC_Tools/jlink_scope/*.miora
 PC_Tools/jlink_scope/snap_verify_paths.json
+
+# Additional local backups & bytecode
+*.bak
+*.bak_*
+*.bak.*

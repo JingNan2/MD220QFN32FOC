@@ -11,6 +11,7 @@
 #include "board_pi.h"
 #include "board_qmath.h"
 #include "board_hall.h"
+#include "board_il.h"
 
 BoardSpd_t g_spd;
 
@@ -701,10 +702,49 @@ static int16_t Spd_ComputeTargetIq(int16_t ref_rpm, int16_t feedback_rpm,
 
 static void Spd_Disable(void)
 {
+  int16_t iq_seed;
+  int16_t ref_abs;
+  int32_t ff_cnt;
+  int32_t integ_seed;
+
+  /* 手动电流模式（spd_en=0）无扰切换预置：
+     原逻辑把速度给定斜坡 s_ref_ramp_rpm 和积分器全部清零，一旦从手动模式切回速度环，
+     给定从 0rpm 重新爬坡而电机仍在高速旋转，速度误差瞬间为大负值，PI 输出顶到 -BRAKE 下限
+     强力刹车，导致掉速甚至触发 Hall Lost（fault_code=3）。
+     现改为每 1ms 跟踪当前反馈转速与实际执行的 q 轴电流给定，使切回速度环第一拍从当前工况平滑起步。
+     注：I-f 启动交接与停机重启均会经 BoardSpd_Seed / BoardSpd_Reset 重新覆写，不受此处预置影响。 */
+  iq_seed = g_il.iq_ref;
+  ref_abs = g_spd.speed_fb_rpm;
+  if (ref_abs < 0)
+  {
+    ref_abs = (int16_t)(-ref_abs);
+  }
+  /* 扣除 Spd_AddFeedForward 会叠加的前馈分量，使切回第一拍总输出恰等于 iq_seed（无运行时除法） */
+  ff_cnt = 0;
+  if ((iq_seed != 0) && (ref_abs != 0))
+  {
+    ff_cnt = (((int32_t)BOARD_SPD_IQ_FF * (int32_t)ref_abs) * 2796) >> 23;
+    if (g_spd.speed_fb_rpm < 0)
+    {
+      ff_cnt = -ff_cnt;
+    }
+  }
+  integ_seed = (int32_t)iq_seed - ff_cnt;
+  if (integ_seed > (int32_t)BOARD_SPD_IQ_MAX)
+  {
+    integ_seed = (int32_t)BOARD_SPD_IQ_MAX;
+  }
+  else if (integ_seed < (int32_t)(-BOARD_SPD_IQ_BRAKE))
+  {
+    integ_seed = (int32_t)(-BOARD_SPD_IQ_BRAKE);
+  }
+
   BoardPi_Reset(&s_speed_pi);
+  s_speed_pi.integrator_q15 = (integ_seed << 15);
+  s_speed_pi.out = (int16_t)integ_seed;
+  s_iq_slew_cnt = iq_seed;
+  s_ref_ramp_rpm = g_spd.speed_fb_rpm;
   g_spd.iq_cmd_cnt = 0;
-  s_iq_slew_cnt = 0;
-  s_ref_ramp_rpm = 0;
   s_speed_tick_ms = 0u;
 }
 

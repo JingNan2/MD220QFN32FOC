@@ -1,3 +1,19 @@
+# 【主目录与 24kHz 合并更新说明（2027-01-02 17:12 定版）】
+
+- **唯一主工程目录**：`D://project//MCU//YS32//FOC学习//MD220QFN32FOC-mainV0.2//MD220QFN32FOC-main`（工作区根目录 A）。
+- **底层基线已切换为 C 分支（24kHz）**：2027-01-02 下午把 `D://project//MCU//YS32//FOC学习//MD220QFN32FOC_24kHz_1231//MD220QFN32FOC-main`（C）的源码、`uvprojx`、`.sct`、`startup_ys32md220.s`（Stack_Size=0x200）合并进 A（不是之前的 16kHz B 分支！）。保留 C 的 24kHz 载波（ARR=1000）、纯 Flash 执行（无 RAMCODE1 段，代码在 Flash 运行）、头文件内联 SVM/倒数运算、缺相保护 `App1ms_ServicePhaseLoss`（`MOTOR_PHASE_LOSS_EN=1`）。
+- **合并时叠加的修改**：
+  1. `board_spd.c` `Spd_Disable()`：移植手/自动无扰切换修复（跟踪 `s_ref_ramp_rpm` 与实际 `iq_ref` 预置积分器，修掉切回速度环从 0rpm 爬坡猛踩刹车至 -BRAKE 甚至 Hall Lost 的 Bug，已实测 24kHz 下平顺）。
+  2. `motor_param.h` 新增 `MOTOR_A_TO_IQ(a)`：安培值直接转 `iq_ref` counts（正负对称四舍五入，409.5 counts/A，1 count≈2.442mA）。
+  3. 上电默认纯电流环：`MOTOR_CONTROL_MODE = MOTOR_CTRL_MODE_CURRENT`（`spd_en=0`），`MOTOR_IQ_DEFAULT_CNT = MOTOR_A_TO_IQ(0.30f)` = 123 counts（0.30A）。`run_req` 上电默认 1 自动启动。
+  4. 零偏：`MOTOR_HALL_COMPENSATION` 宏改为 `17400`；且 Flash 参数槽 **新槽 `0x6F00`（seq=16）** 已通过固件 `param_save_cmd=1` 保存 `comp=17400`（flags=3），上电 `Hall_Load` 加载 `0x6F00` 得 `comp=17400`。旧槽 `0x6E00`（seq=15，comp=14621）保留作备份。烧录务必保留工程自带 `-S0` 扇区擦除。
+  5. 电流环 PI 保持 C 默认：`MOTOR_CUR_BW_HZ=2400.0f`、`MOTOR_CUR_PI_SCALE=1.0f`（24kHz 折算初值 `cur_kp_q4=906, cur_ki_q8=432`），`MOTOR_DECOUPLE_EN=0`（C 量产默认裁掉解耦）。
+  6. `MOTOR_SNAP_EN` 量产恢复为 `0`（与 C 原默认一致）：注意本工程纯 Flash 执行在 24kHz 下 ISR 预算 2000 cycles，若临时把 `MOTOR_SNAP_EN` 改 1 用于快照调参，连续录制期间 ISR 峰值可达 2613 cycles 使 `isr_ovf_cnt` 增长（停录即停增，不触发停机）；录制外的空跑 `isr_ovf` 为 0（最大单拍峰值约 1926~1989 cycles）。
+- **实测效果（纯电流环 0.30A、零偏 17400、24kHz）**：相电流 **THD ≈ 4.8%~5.05%（H5≈4.2%）**，`iq` 纹波 std≈8mA，`id` 纹波 std≈16mA，转速平衡在约 2700~2850rpm，`fault_code=0`。
+- **备份位置**：`..\backup_A_pre_sync_20270102`（A 原 12月29日旧版备份）、`..\backup_A_pre_c24khz_merge_20270102`（16kHz B 合并进 A 的版本备份）、Flash 参数槽备份 `D://project//MCU//YS32//diag_cur_0102//flash_param_slots_backup_0102.json`。
+
+---
+
 # AGENTS.md — HallFOC_MD220 V0.2（有感 FOC 工程）
 
 > 本文件供 AI 编码助手（KimiCode 等）作为项目主上下文。改代码前先读这里的约束与约定。
@@ -13,7 +29,7 @@
   当前定版为纯 Flash 运行（.sct 已去掉 RW_IRAM2 / RAMCODE1 段，无函数挂 RAM_HOT），RW_IRAM1 为 0x20000000..0x20001000（24kHz 重拍优化后实占 1176B：数据+512B 栈+80B 边沿队列，Stack_Size=0x200），其余约 2.9KB SRAM 全空闲。
 - CLI 编译命令（在 MDK-ARM 目录执行，Git Bash 注意 bash 的 `type` 不是查看文件命令，用 `cat`）：
   ```bash
-  cd "F:/File/YS32/Project/MD220QFN32FOC-main/MDK-ARM"
+  cd "D:/project/MCU/YS32/FOC学习/MD220QFN32FOC-mainV0.2/MD220QFN32FOC-main/MDK-ARM"
   "D:/Soft/Keil/Keil_v5/UV4/UV4.exe" -j0 -r HallFOC_MD220_optimized.uvprojx -o build_log.txt
   tail -5 build_log.txt   # 看 0 Error(s), 0 Warning(s)
   ```
