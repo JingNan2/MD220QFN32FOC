@@ -19,9 +19,9 @@ extern volatile int16_t hall_compensation;
 /* PWM tick (g_board.jeoseq_count) of the last accepted Hall edge. */
 volatile uint32_t hall_last_edge_tick = 0u;
 
-/* 默认扇区约定：state 1 -> step 0。 */
-uint8_t s_step_map[7] = {0u, 0u, 4u, 5u, 2u, 1u, 3u};
-static const uint8_t s_default_map[7] = {0u, 0u, 4u, 5u, 2u, 1u, 3u};
+/* 默认相序统一由 motor_param.h 的 MOTOR_HALL_DEFAULT_STEP_MAP 配置（约定 state 1 -> step 0）。 */
+uint8_t s_step_map[7] = MOTOR_HALL_DEFAULT_STEP_MAP;
+static const uint8_t s_default_map[7] = MOTOR_HALL_DEFAULT_STEP_MAP;
 
 #define HALL_SLOT0          (0x08006E00u)
 #define HALL_SLOT1          (HALL_SLOT0 + FLASH_PAGE_SIZE)
@@ -162,6 +162,12 @@ static uint8_t Hall_Load(void)
       ((latest == 0) || ((int32_t)(b[2] - latest[2]) > 0))) latest = b;
 
   BoardSpd_ClearHallGeometry(); /* also marks geometry initialized before BoardSpd_Init */
+  if (MOTOR_HALL_FLASH_OVERRIDE_EN == 0u)
+  {
+    /* 手动头文件参数模式：忽略 Flash 自学习槽，仅采用 motor_param.h 中的相序/零偏/扇区宏 */
+    g_hall_learn_packed = BoardHall_PackCurrentMap();
+    return 0u;
+  }
   if (latest != 0)
   {
     s_record_addr = (uint32_t)latest;

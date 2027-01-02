@@ -136,11 +136,31 @@ static const int16_t s_default_step_ofs_q16[6] = MOTOR_HALL_STEP_OFS_Q16;
 void BoardSpd_ClearHallGeometry(void)
 {
   uint8_t step;
+  int32_t b_cur, b_next, width_q16;
 
   for (step = 0u; step < 6u; step++)
   {
     hall_step_ofs_q16[step] = (uint16_t)s_default_step_ofs_q16[step];
-    hall_step_scale_q8[step] = 256u;
+  }
+  /* 由 ofs 相邻扇区边界差自动推导 Q8 斜率 scale（与自学习测宽公式一致），
+     换电机只需在 motor_param.h 维护 OFS 一张表，无需手工同步 SCALE 表。 */
+  for (step = 0u; step < 6u; step++)
+  {
+    b_cur = (int32_t)step * 10923 + (int32_t)s_default_step_ofs_q16[step];
+    if (step < 5u)
+    {
+      b_next = (int32_t)(step + 1u) * 10923 + (int32_t)s_default_step_ofs_q16[step + 1u];
+    }
+    else
+    {
+      b_next = 65536; /* 一圈电角度 65536 */
+    }
+    width_q16 = b_next - b_cur;
+    if (width_q16 <= 0)
+    {
+      width_q16 = 10923; /* 偏移配置异常导致宽度非正时兜底按 60°，防负斜率 */
+    }
+    hall_step_scale_q8[step] = (uint16_t)(((uint32_t)width_q16 * 256u + 5461u) / 10923u);
   }
   hall_step_geom_valid = 1u;
   hall_sector_comp_en = (uint8_t)MOTOR_HALL_SECTOR_COMP_EN;

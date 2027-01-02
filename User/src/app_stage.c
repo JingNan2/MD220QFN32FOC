@@ -365,10 +365,15 @@ static __forceinline uint16_t HallInterpEdgeReset(uint8_t step_in, uint32_t now)
   if (last_step != 0xFFu)
   {
     uint32_t prev = last_step + 5u;
+    uint32_t last_next = last_step + 1u;
 
     if (prev >= 6u)
     {
       prev -= 6u;
+    }
+    if (last_next >= 6u)
+    {
+      last_next = 0u;
     }
     period_ticks = now - s_hall_edge_tick;
     /* 复用同一次区间判断结果，供下方双扇区斜率计算直接使用 */
@@ -377,7 +382,9 @@ static __forceinline uint16_t HallInterpEdgeReset(uint8_t step_in, uint32_t now)
       period_ok = 1u;
       s_edge_period_ticks = period_ticks;
     }
-    if (step == next)
+    /* 修复方向锁死：原判断误用按当前 step 计算的 next（恒有 step != next），
+       导致倒退一次后 sign 卡在 -1；改为与上一扇区 last_step 的后继扇区比较 */
+    if (step == last_next)
     {
       sign = 1;
     }

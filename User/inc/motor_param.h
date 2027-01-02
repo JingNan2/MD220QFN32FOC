@@ -44,7 +44,7 @@
 
 #define MOTOR_CUR_KC_PU               (0.999f)
 #define MOTOR_MOD_MAX_PU              (0.95f)       /* PU16 -> 62259，约 95% 调制深度（线性 SVPWM 区内，释放 3000rpm 电压裕量） */
-#define MOTOR_IQ_DEFAULT_CNT          MOTOR_A_TO_IQ(0.50f) /* 手动 iq_ref 上电默认值：0.30A ≈ 123 counts（经下方 MOTOR_A_TO_IQ 宏换算） */
+#define MOTOR_IQ_DEFAULT_CNT          MOTOR_A_TO_IQ(0.50f) /* 手动 iq_ref 上电默认值：0.50A ≈ 205 counts（经 MOTOR_A_TO_IQ 宏换算） */
 
 /* 相电流限制单位 A
    MIN：驱动方向最小电流地板，低速/启动时防止输出太小转不起来
@@ -64,7 +64,7 @@
 /* 外环默认模式：0=手动电流，1=速度环；只决定上电默认，运行时仍可改 spd_en */
 #define MOTOR_CTRL_MODE_CURRENT       (0)
 #define MOTOR_CTRL_MODE_SPEED         (1)
-#define MOTOR_CONTROL_MODE            (MOTOR_CTRL_MODE_CURRENT ) /* 2027-01-02 起默认上电纯电流环（spd_en=0），iq_ref 取上面默认 0.30A */
+#define MOTOR_CONTROL_MODE            (MOTOR_CTRL_MODE_CURRENT ) /* 2027-01-02 起默认上电纯电流环（spd_en=0），iq_ref 取上面 MOTOR_IQ_DEFAULT_CNT */
 
 #define MOTOR_SPD_PERIOD_MS           (2u)          /* 速度环周期 2 ms */
 #define MOTOR_SPD_KP_PU               (0.12f)     /* Q15_PU -> 4000 *///(0.1221f)  
@@ -86,25 +86,31 @@
 #define MOTOR_STOP_RAMP_MS            (200u)        /* 停机电流收尾时间 */
 
 /* ============================== 5. 霍尔 ================================= */
-/* ---- 5.1 霍尔零点偏移 / 相位超前 / 扇区几何补偿 ---- */
+/* ---- 5.1 默认相序 / Flash 优先级 / 霍尔零点偏移 / 扇区几何补偿 ---- */
+/* 默认相序映射表 s_step_map[0..6]（下标为霍尔原始状态 u|(v<<1)|(w<<2)，值 0 不用，1..6 映射到 step 0..5；
+   约定 state 1 -> step 0，当前新电机正向序列 1->3->2->6->4->5 对应 packed=0x546231）。 */
+#define MOTOR_HALL_DEFAULT_STEP_MAP   {0u, 0u, 2u, 1u, 4u, 5u, 3u}
+
+/* 上电时 Flash 自学习参数槽（0x08006E00 / 0x08006F00）是否优先于本头文件宏：
+   1 = 优先采用 Flash 里最近一次自学习保存的相序/零偏/扇区参数（默认，兼容 Web/脚本自学习持久化）；
+   0 = 忽略 Flash 自学习记录，完全使用本头文件的相序/零偏/ofs/带宽宏（手动改参数换电机时设为 0，防止旧电机 Flash 参数覆盖）。 */
+#define MOTOR_HALL_FLASH_OVERRIDE_EN  (1u)
 /* 霍尔零点偏移（唯一偏移量，Q16 角度计数，65536=360°；与官方 HALL_COMPENSATION 对应）
    已移除原 -120° 与 -90° 坐标偏移并合并到本值，由 ud≈0 校准更新。 */
-#define MOTOR_HALL_COMPENSATION       (17400)       /* 霍尔零点偏移，Q16 角度计数（实测 ud_mean≈0 最优值，已保存至 Flash seq16 @0x6F00） */
+#define MOTOR_HALL_COMPENSATION       (-15262)      /* 新电机霍尔零点偏移 Q16 ≈ -83.84°（2027-01-02 实测 600rpm 下 ud≈0 最优，已存 Flash seq18） */
 #define MOTOR_HALL_ADV_DEG            (0.0f)        /* 超前角上电默认值(度)，运行中可改 hall_adv_deg10；代码内硬限幅30°防误填 */
 #define MOTOR_HALL_ADV_REF_RPM        (3000)        /* 到该转速时达到最大超前角 */
 #define MOTOR_HALL_ADV_LPF_SHIFT      (3u)          /* 超前角低通，约 8ms @1kHz */
 /* 1=按实测静态霍尔扇区几何做分扇区插值（真实起点 ofs + 按真实宽度归一化的角速度斜率 + 真实宽度钳位），
    0=旧版固定每扇区60°插值（运行中也可改 hall_sector_comp_en 做 A/B 对比）。
-   2026-12-29 晚：实测本机 1000rpm 稳态 6 个扇区 16kHz 周期（按 step 0..5 顺序）为
-   [75, 86, 76, 73, 87, 75] ticks（真实扇区角约 57.2°/65.6°/58.0°/55.7°/66.4°/57.2°，非 60° 等宽）。
-   旧算法在 period>64（<1250rpm）时用上一扇区 60°/T 斜率 + 固定 59.65° 钳位，导致窄扇区边沿角度瞬跳约 8°、
-   宽扇区平顶卡死约 0.8ms，三相电流不对称、3 次谐波达基波 40%、ud 大幅脉动。
-   注意：下面的 ofs 宏表对应默认正向霍尔顺序（1->3->2->6->4->5 映射出的 step 0..5）；若改了霍尔顺序映射，
-   需重新稳态测扇区宽度更新本表（或把 MOTOR_HALL_SECTOR_COMP_EN 置 0）。 */
+   2027-01-02 新电机实测：1000rpm 稳态测得 6 扇区真实宽度约 60.34/59.33/59.83/61.34/57.32/61.84°，
+   对应霍尔顺序 1->3->2->6->4->5（s_step_map={0,0,2,1,4,5,3}）与 hall_compensation=-15262。
+   注意：下面的 ofs 宏表对应上述新电机正向霍尔顺序；若更换电机或改了霍尔顺序映射，
+   需重新做稳态测扇区学习更新本表（或把 MOTOR_HALL_SECTOR_COMP_EN 置 0）。 */
 #define MOTOR_HALL_SECTOR_COMP_EN     (1)
 /* step 0..5 扇区起点相对 step*DEG60_Q16 的静态偏移（Q16 计数，int16，ofs[0]=0）：
    由 B[k]=round(65536*sum(W[0..k-1])/sum(W))、ofs[k]=B[k]-k*10923 算得，sum(width)==65536 严格成立。 */
-#define MOTOR_HALL_STEP_OFS_Q16       { (int16_t)0, (int16_t)-509, (int16_t)508, (int16_t)138, (int16_t)-649, (int16_t)507 }
+#define MOTOR_HALL_STEP_OFS_Q16       { (int16_t)0, (int16_t)61, (int16_t)-61, (int16_t)-92, (int16_t)152, (int16_t)-336 } /* 新电机实测扇区宽度 60.34/59.33/59.83/61.34/57.32/61.84° */
 
 /* ---- 5.2 霍尔顺序自学习配置（全部集中在这里，按下面 1 -> 2 -> 3 三层选即可） ---- */
 /* ==========================================================================
@@ -132,7 +138,7 @@
  * ========================================================================== */
 
 /* ---- 第 1 层：自学习总开关（0=关闭 / 1=开启） ---- */
-#define MOTOR_HALL_LEARN_EN                (0u)
+#define MOTOR_HALL_LEARN_EN                (0u)     /* 2027-01-02 新电机霍尔参数已学完固化，恢复正常运行（上电 run_req=1 自动启动） */
 
 /* ---- 第 2 层：自学习启动方式（Web 调试 / 直接上电调试） ---- */
 #define MOTOR_HALL_LEARN_START_WEB         (1u)     /* 方式常量：Web 界面手动开始 */
